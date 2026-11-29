@@ -10,9 +10,9 @@ Unofficial Windows mod project for native two-player online co-op in Voidigo. Th
 | --- | --- |
 | Windows build detection | Validates the original x86 executable and game data for Steam build `12315348` by SHA-256. |
 | Steam matchmaking | The standalone probe and the in-game bridge each created and verified a private two-slot lobby under Voidigo App ID `1304680`. |
-| Steam peer transport | The standalone and in-game tests support a same-lobby P2P exchange. The game test also sends fixed-size keyboard and aim snapshots. The codec and stale-input handling pass offline tests. A live two-account exchange is pending. |
+| Steam peer transport | A live two-account test completed the handshake between the in-game host and the Windows guest tool. The host decoded an input frame and recorded a keyboard action from the guest. Steam reported a direct route for the test. |
 | Game entry point | A local x86 bridge fixes the retired menu's input lookup. An earlier build of the isolated local test was verified to reach camp with one player. |
-| Two player slots and cameras | The current source has opt-in tests for the game's native two-actor spawn path and for choosing camera target zero or one. Both need in-game verification. |
+| Two player slots and cameras | An isolated camp test observed only slot zero. The two-actor spawn and player-local camera test are still open. |
 | Shared gameplay | Consuming Steam inputs in the two player slots and synchronizing world state, progression, and combat are open. |
 
 ## Why the mod needs game changes

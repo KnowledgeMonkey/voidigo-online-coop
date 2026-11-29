@@ -49,9 +49,21 @@ struct LobbyEnter {
     bool locked;
     std::uint32_t response;
 };
+
+struct PeerSessionState {
+    std::uint8_t active;
+    std::uint8_t connecting;
+    std::uint8_t error;
+    std::uint8_t relayed;
+    std::int32_t queuedBytes;
+    std::int32_t queuedPackets;
+    std::uint32_t remoteAddress;
+    std::uint16_t remotePort;
+};
 #pragma pack(pop)
 static_assert(sizeof(LobbyCreated) == 16 && offsetof(LobbyCreated, id) == 8);
 static_assert(sizeof(LobbyEnter) == 24 && offsetof(LobbyEnter, response) == 16);
+static_assert(sizeof(PeerSessionState) == 20 && offsetof(PeerSessionState, relayed) == 3);
 
 class SteamLibrary {
 public:
@@ -338,6 +350,16 @@ public:
 
     InputState PeerInput() const {
         return remoteInput_.Current(RemoteInput::Clock::now());
+    }
+
+    std::optional<bool> PeerIsRelayed() const {
+        PeerSessionState state{};
+        const auto readState = library_.Get<bool (*)(void*, SteamId, PeerSessionState*)>(
+            "SteamAPI_ISteamNetworking_GetP2PSessionState");
+        if (!peer_ || !readState(networking_, peer_, &state) || !state.active) {
+            return std::nullopt;
+        }
+        return state.relayed != 0;
     }
 
     void PumpCallbacks() const {

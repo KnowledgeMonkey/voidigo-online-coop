@@ -41,6 +41,7 @@ constexpr std::uintptr_t kTitleStepScript = 0x007E1F70;
 constexpr std::uintptr_t kRoomGoto = 0x035437B0;
 constexpr std::uintptr_t kViewFollow = 0x005062B0;
 constexpr std::uintptr_t kPlayerSpawn = 0x0002F100;
+constexpr std::uintptr_t kGenerateWorld = 0x00C92D90;
 constexpr std::uintptr_t kGameGlobalObject = 0x03D36BB0;
 constexpr std::size_t kCoopEnabled = 0x946;
 constexpr double kMultiplayerMenu = 1046;
@@ -267,8 +268,17 @@ const LaunchOptions& Options() {
 
 Value* GameCoopFlag() {
     const auto* global = *reinterpret_cast<const std::uintptr_t* const*>(imageBase + kGameGlobalObject);
-    auto* fields = global ? reinterpret_cast<Value*>(global[1]) : nullptr;
-    return fields ? &fields[kCoopEnabled] : nullptr;
+    if (!global) {
+        return nullptr;
+    }
+    auto* fields = reinterpret_cast<Value*>(global[1]);
+    if (fields) {
+        return &fields[kCoopEnabled];
+    }
+    // The native scripts use the variable accessor when the dense field array is absent.
+    const auto* vtable = reinterpret_cast<const std::uintptr_t*>(global[0]);
+    using AccessVariable = Value* (__thiscall *)(const void*, int);
+    return vtable ? reinterpret_cast<AccessVariable>(vtable[1])(global, static_cast<int>(kCoopEnabled)) : nullptr;
 }
 
 bool IsNumeric(const Value& value) {
@@ -278,7 +288,14 @@ bool IsNumeric(const Value& value) {
 
 bool CoopIsEnabled() {
     const auto* coop = GameCoopFlag();
-    return coop && IsNumeric(*coop) && coop->real > 0.5;
+    if (!coop) {
+        return false;
+    }
+    switch (coop->kind & kKindMask) {
+        case 7: return static_cast<std::int32_t>(coop->integer) != 0;
+        case 10: return coop->integer != 0;
+        default: return IsNumeric(*coop) && coop->real > 0.5;
+    }
 }
 
 void RequestTwoActors() {
@@ -286,14 +303,29 @@ void RequestTwoActors() {
         return;
     }
     auto* coop = GameCoopFlag();
-    if (!coop || !IsNumeric(*coop)) {
-        Trace("Two-actor test could not find the original co-op setting.");
+    if (!coop) {
+        Trace("Two-actor test could not resolve the original co-op setting.");
+        return;
+    }
+    const auto kind = coop->kind & kKindMask;
+    if (!IsNumeric(*coop) && kind != 5 && kind != 7 && kind != 10) {
+        Trace("Two-actor test found an unexpected type for the original co-op setting.");
+        return;
+    }
+    if (CoopIsEnabled()) {
         return;
     }
     // The original local co-op menu sets this flag and the native spawner reads it.
     *coop = Value{};
     coop->real = 1;
     Trace("Two-actor test enabled the native co-op spawn path.");
+}
+
+Value* GenerateLocalWorld(void* self, void* other, Value* result, int argc, Value** args) {
+    if (localWorldStarted) {
+        RequestTwoActors();
+    }
+    return reinterpret_cast<Script>(imageBase + kGenerateWorld)(self, other, result, argc, args);
 }
 
 Value* ObservePlayerSpawn(void* self, void* other, Value* result, int argc, Value** args) {
@@ -444,6 +476,10 @@ void UpdateSteamTest(const LaunchOptions& options) {
                     return;
                 }
                 Trace("Voidigo in-game Steam peer exchange completed.");
+                const auto relayed = session->PeerIsRelayed();
+                if (relayed.has_value()) {
+                    Trace(*relayed ? "Steam reports a relay route." : "Steam reports a direct route.");
+                }
                 inputDeadline = now + std::chrono::seconds(15);
                 transferReady = true;
             }
@@ -505,9 +541,9 @@ Value* LoadLocalTest(void* self, void* other, Value* result, int argc, Value** a
         Trace("Local Test is applying the ordinary save menu's world reset.");
         Value resetResult{};
         resetResult.kind = 5;
+        localWorldStarted = true;
         RequestTwoActors();
         reinterpret_cast<Script>(imageBase + kWorldReset)(self, other, &resetResult, 0, nullptr);
-        localWorldStarted = true;
         Trace("Local Test returned from scr_world_reset.");
     }
     return value;
@@ -536,6 +572,7 @@ void InstallMenuInput() {
     RedirectCall(imageBase, 0x02EBEA8C, kTitleStepScript, reinterpret_cast<std::uintptr_t>(&UpdateTitle));
     RedirectCall(imageBase, 0x004F6185, kViewFollow, reinterpret_cast<std::uintptr_t>(&FollowLocalPlayer));
     RedirectCall(imageBase, 0x00C95913, kPlayerSpawn, reinterpret_cast<std::uintptr_t>(&ObservePlayerSpawn));
+    RedirectCall(imageBase, 0x02D786E8, kGenerateWorld, reinterpret_cast<std::uintptr_t>(&GenerateLocalWorld));
 }
 }  // namespace
 
