@@ -1,0 +1,3 @@
+LIBRARY GMonitor
+EXPORTS
+    gmonitor_stub

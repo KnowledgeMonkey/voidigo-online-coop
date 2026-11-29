@@ -6,6 +6,10 @@ param(
 
     [string] $PreviewPath = (Join-Path $PSScriptRoot '.preview/Voidigo'),
 
+    [string] $BridgePath,
+
+    [switch] $IsolatedProfile,
+
     [switch] $CheckOnly
 )
 
@@ -85,6 +89,14 @@ if ($CheckOnly) {
     return
 }
 
+$bridge = $null
+if ($BridgePath) {
+    $bridge = Get-Item -LiteralPath $BridgePath
+    if ($bridge.PSIsContainer -or $bridge.Extension -ne '.dll') {
+        throw 'BridgePath must point to the built GMonitor.dll.'
+    }
+}
+
 $destination = [IO.Path]::GetFullPath($PreviewPath)
 Assert-PlainDirectoryPath $sourcePath
 Assert-PlainDirectoryPath $destination
@@ -126,6 +138,20 @@ try {
     }
     finally {
         $stream.Dispose()
+    }
+    if ($bridge) {
+        Copy-Item -LiteralPath $bridge.FullName -Destination (Join-Path $stage 'GMonitor.dll') -Force
+    }
+    if ($IsolatedProfile) {
+        # GEN8's filename/internal name and display name are separate STRG entries.
+        $data = [IO.File]::Open((Join-Path $stage 'data.win'), [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+        try {
+            Update-Bytes $data 0x01A7C954 ([Text.Encoding]::ASCII.GetBytes('voidigo')) ([Text.Encoding]::ASCII.GetBytes('vdgcdev'))
+            Update-Bytes $data 0x01A7C96C ([Text.Encoding]::ASCII.GetBytes('Voidigo')) ([Text.Encoding]::ASCII.GetBytes('VdgcDev'))
+        }
+        finally {
+            $data.Dispose()
+        }
     }
 
     [IO.Directory]::Move($stage, $destination)
