@@ -1,0 +1,7 @@
+/.preview/
+/build/
+*.log
+*.dll
+*.exe
+*.win
+*.dat
