@@ -404,6 +404,7 @@ void UpdateSteamTest(const LaunchOptions& options) {
     static bool exchanging = false;
     static bool transferReady = false;
     static bool receivedInput = false;
+    static bool receivedAction = false;
     static voidigo::RemoteInput::Clock::time_point nextInput{};
     static voidigo::RemoteInput::Clock::time_point inputDeadline{};
     if (finished) {
@@ -452,6 +453,10 @@ void UpdateSteamTest(const LaunchOptions& options) {
                     if (session->PollInput(ReadFocusedControls()) && !receivedInput) {
                         Trace("Received a valid keyboard and aim frame from the other Steam player.");
                         receivedInput = true;
+                    }
+                    if (!receivedAction && session->PeerInput().buttons != 0) {
+                        Trace("Received a keyboard action from the other Steam player.");
+                        receivedAction = true;
                     }
                 }
                 return;

@@ -9,7 +9,7 @@ Unofficial Windows mod project for native two-player online co-op in Voidigo. Th
 | Component | Evidence |
 | --- | --- |
 | Windows build detection | Validates the original x86 executable and game data for Steam build `12315348` by SHA-256. |
-| Steam matchmaking | The x86 probe initialized Steam under Voidigo App ID `1304680`, created a private two-slot lobby, and verified the local member and lobby metadata. |
+| Steam matchmaking | The standalone probe and the in-game bridge each created and verified a private two-slot lobby under Voidigo App ID `1304680`. |
 | Steam peer transport | The standalone and in-game tests support a same-lobby P2P exchange. The game test also sends fixed-size keyboard and aim snapshots. The codec and stale-input handling pass offline tests. A live two-account exchange is pending. |
 | Game entry point | A local x86 bridge fixes the retired menu's input lookup. An earlier build of the isolated local test was verified to reach camp with one player. |
 | Two player slots and cameras | The current source has opt-in tests for the game's native two-actor spawn path and for choosing camera target zero or one. Both need in-game verification. |
@@ -81,9 +81,11 @@ The script checks the original executable and game data, stages a separate copy,
 Start-Process "$preview/voidigo.exe" -WorkingDirectory $preview -ArgumentList '--voidigo-coop-auto-menu','--voidigo-coop-steam-check'
 ```
 
-Look in the newest `voidigo-coop-bridge-*.log` in the preview directory. The expected success line is `Voidigo in-game Steam test verified a private two-slot lobby.` This launch mode works without selecting Play if the automatic title transition succeeds. A live game-side result is pending.
+Look in the newest `voidigo-coop-bridge-*.log` in the preview directory. The verified success line is `Voidigo in-game Steam test verified a private two-slot lobby.` The automatic title transition opens the test menu.
 
 For a two-PC input transport test, close other copies of the preview and substitute `--voidigo-coop-host` for the Steam check on one PC. Use `--voidigo-coop-join=<lobby-id>` on the other PC. The host log reports the ID. Both processes must reach `Steam input transport test completed.` The input stream stays in the multiplayer menu and does not start or control an online run.
+
+The guest can also join using the small Windows guest ZIP from the current prerelease. Extract it, run `Join-Steam-Test.cmd`, and enter the host's lobby ID. It asks for your game folder if Voidigo is installed in a different Steam library. Both players need Steam open, their own copy of Voidigo, and to be Steam friends. Once connected, press **W**, **A**, **S**, **D**, or **Space** to send a keyboard action. In the guest tool, arrow keys send aim samples. The test prints the result after 15 seconds.
 
 ### Two local actors and camera target
 

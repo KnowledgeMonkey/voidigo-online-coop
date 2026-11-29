@@ -336,6 +336,14 @@ public:
         return peer_ && OtherMember() == peer_;
     }
 
+    InputState PeerInput() const {
+        return remoteInput_.Current(RemoteInput::Clock::now());
+    }
+
+    void PumpCallbacks() const {
+        library_.Get<void (*)()>("SteamAPI_RunCallbacks")();
+    }
+
 private:
     void EnsureExchangeReady() const {
         if (!lobby_ || exchangeDeadline_ != std::chrono::steady_clock::time_point{}) {
@@ -358,7 +366,7 @@ private:
     }
 
     void Pump() const {
-        library_.Get<void (*)()>("SteamAPI_RunCallbacks")();
+        PumpCallbacks();
         std::this_thread::sleep_for(25ms);
     }
 
