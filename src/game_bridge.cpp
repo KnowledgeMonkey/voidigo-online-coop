@@ -10,8 +10,10 @@
 #include <cstring>
 #include <cwchar>
 #include <limits>
+#include <random>
 #include <string_view>
 
+#include "shared_run.hpp"
 #include "steam_session.hpp"
 
 namespace {
@@ -39,6 +41,8 @@ constexpr std::uintptr_t kCallBuiltin = 0x03526E80;
 constexpr std::uintptr_t kLocalStart = 0x02C7D620;
 constexpr std::uintptr_t kLoadSave = 0x00A3BA60;
 constexpr std::uintptr_t kFindInstances = 0x035271D0;
+constexpr std::uintptr_t kNextInstance = 0x03527510;
+constexpr std::uintptr_t kEndInstanceSearch = 0x03527100;
 constexpr std::uintptr_t kWorldReset = 0x00B77990;
 constexpr std::uintptr_t kTitleStepScript = 0x007E1F70;
 constexpr std::uintptr_t kRoomGoto = 0x035437B0;
@@ -50,7 +54,16 @@ constexpr std::uintptr_t kUpdateNetcode = 0x02C7F120;
 constexpr std::uintptr_t kPlayerReset = 0x023B4110;
 constexpr std::uintptr_t kWorldGotoOrder = 0x00B75FB0;
 constexpr std::uintptr_t kPortalOrderArguments = 0x038CB910;
+constexpr std::uintptr_t kAreaGetSeed = 0x00D961E0;
+constexpr std::uintptr_t kReadInstanceArray = 0x0353C9A0;
+constexpr std::uintptr_t kGotoArea = 0x00D2A070;
+constexpr std::uintptr_t kPassageMode = 0x03C0A4D0;
+constexpr std::uintptr_t kRandomSetSeedIndex = 0x03C7D8D8;
 constexpr std::uintptr_t kControlLogic = 0x00530730;
+constexpr std::uintptr_t kControlAim = 0x00538E10;
+constexpr std::uintptr_t kValueIsTrue = 0x03528190;
+constexpr std::uintptr_t kPlayerOnDodge = 0x003F56A0;
+constexpr std::uintptr_t kCoopRebound = 0x028ED6D0;
 constexpr std::uintptr_t kWritableArrayItem = 0x03527E40;
 constexpr std::uintptr_t kReadArrayItem = 0x00005E80;
 constexpr std::uintptr_t kFindInstanceById = 0x03520CE0;
@@ -60,14 +73,29 @@ constexpr std::uintptr_t kGameGlobalObject = 0x03D36BB0;
 constexpr std::size_t kCoopEnabled = 0x946;
 constexpr std::size_t kPlayerInstances = 0x2CCF;
 constexpr std::size_t kSpawnPlayerSlot = 0x2D54;
+constexpr std::size_t kWorldRunSeed = 0x1AE3;
+constexpr std::size_t kWorldIndex = 0x4367;
 constexpr double kMultiplayerMenu = 1046;
 std::uintptr_t imageBase = 0;
 wchar_t logPath[MAX_PATH]{};
 bool tracingLocalSave = false;
 bool localWorldStarted = false;
 bool combatWorldRequested = false;
+bool firstCombatAreaGenerated = false;
+double observedAreaSeed = 0;
+double startingArea = -1;
+double startingWorld = -1;
+unsigned campFrames = 0;
 bool steamMovementRun = false;
 voidigo::InputState peerControls{};
+std::uint32_t sharedSeed = 0;
+int sharedLocalSlot = -1;
+voidigo::RunInputs sharedInputs;
+std::array<voidigo::InputState, 2> sharedFrame{};
+std::array<voidigo::InputState, 2> previousSharedFrame{};
+std::optional<voidigo::RunCheckpoint> peerCheckpoint;
+const voidigo::InputState* currentAim = nullptr;
+int currentAimSlot = -1;
 
 void InitializeLogPath() {
     wchar_t path[MAX_PATH]{};
@@ -185,8 +213,13 @@ struct LaunchOptions {
     bool twoActors = false;
     bool combatTest = false;
     bool movementTest = false;
+    bool dodgeTest = false;
+    bool aimTest = false;
     bool steamMenu = false;
     bool hostMovementTest = false;
+    bool sharedRun = false;
+    int replayPlayer = -1;
+    std::uint32_t replaySeed = 0;
     int cameraSlot = -1;
     SteamMode steam = SteamMode::None;
     voidigo::SteamId lobby = 0;
@@ -249,6 +282,7 @@ const LaunchOptions& Options() {
             return parsed;
         }
         constexpr std::wstring_view joinPrefix = L"--voidigo-coop-join=";
+        constexpr std::wstring_view seedPrefix = L"--voidigo-coop-seed=";
         for (int i = 1; i < count; ++i) {
             const std::wstring_view arg(args[i]);
             SteamMode mode = SteamMode::None;
@@ -262,10 +296,28 @@ const LaunchOptions& Options() {
                 parsed.combatTest = true;
             } else if (arg == L"--voidigo-coop-movement-test") {
                 parsed.movementTest = true;
+            } else if (arg == L"--voidigo-coop-dodge-test") {
+                parsed.movementTest = true;
+                parsed.dodgeTest = true;
+            } else if (arg == L"--voidigo-coop-aim-test") {
+                parsed.aimTest = true;
             } else if (arg == L"--voidigo-coop-steam-menu") {
                 parsed.steamMenu = true;
             } else if (arg == L"--voidigo-coop-host-movement-test") {
                 parsed.hostMovementTest = true;
+            } else if (arg == L"--voidigo-coop-shared-run") {
+                parsed.sharedRun = true;
+            } else if (arg == L"--voidigo-coop-replay-player=0") {
+                parsed.replayPlayer = 0;
+            } else if (arg == L"--voidigo-coop-replay-player=1") {
+                parsed.replayPlayer = 1;
+            } else if (arg.substr(0, seedPrefix.size()) == seedPrefix) {
+                const auto seed = ReadLobbyId(arg.substr(seedPrefix.size()));
+                if (seed == 0 || seed > std::numeric_limits<std::int32_t>::max()) {
+                    Trace("Choose a replay seed from 1 through 2147483647.");
+                } else {
+                    parsed.replaySeed = static_cast<std::uint32_t>(seed);
+                }
             } else if (arg == L"+connect_lobby" && i + 1 < count) {
                 parsed.lobby = ReadLobbyId(args[++i]);
                 parsed.steamMenu = true;
@@ -287,7 +339,18 @@ const LaunchOptions& Options() {
             }
         }
         LocalFree(args);
-        if (parsed.hostMovementTest) {
+        if (parsed.replayPlayer >= 0) {
+            if (parsed.replaySeed && !parsed.sharedRun && parsed.steam == SteamMode::None && !parsed.steamMenu) {
+                parsed.localTest = true;
+                parsed.autoMenu = true;
+                parsed.twoActors = true;
+                parsed.combatTest = true;
+            } else {
+                Trace("Run a local replay with a seed and without Steam session options.");
+                parsed.replayPlayer = -1;
+            }
+        }
+        if (parsed.hostMovementTest || parsed.sharedRun) {
             parsed.steamMenu = true;
             parsed.twoActors = true;
             parsed.combatTest = true;
@@ -387,6 +450,84 @@ bool IsNumeric(const Value& value) {
     return kind == 0 || kind == 13;
 }
 
+std::optional<double> ReadNumber(const Value* value) {
+    if (!value) {
+        return std::nullopt;
+    }
+    switch (value->kind & kKindMask) {
+        case 0:
+        case 13: return std::isfinite(value->real) ? std::optional<double>(value->real) : std::nullopt;
+        case 7: return static_cast<std::int32_t>(value->integer);
+        case 10: return static_cast<double>(value->integer);
+        default: return std::nullopt;
+    }
+}
+
+std::uint32_t ReplaySeed() {
+    const auto& options = Options();
+    if (sharedLocalSlot >= 0) {
+        return sharedSeed;
+    }
+    return options.isolatedProfile && options.localTest ? options.replaySeed : 0;
+}
+
+Value* RandomizeWorldSeed(void* self, void* other, Value* result, int argc, int index, Value** args) {
+    const auto builtin = reinterpret_cast<Builtin>(imageBase + kCallBuiltin);
+    const auto seed = ReplaySeed();
+    if (!seed) {
+        return builtin(self, other, result, argc, index, args);
+    }
+    Value supplied{};
+    supplied.real = seed;
+    Value* seedArg[] = {&supplied};
+    const auto setter = *reinterpret_cast<const int*>(imageBase + kRandomSetSeedIndex);
+    builtin(self, other, result, 1, setter, seedArg);
+    // scr_randomize_seed then copies this result into the same globals used by area generation.
+    *result = supplied;
+    char message[72]{};
+    std::snprintf(message, sizeof(message), "Set Voidigo's run seed to %lu.", static_cast<unsigned long>(seed));
+    Trace(message);
+    return result;
+}
+
+Value* ObserveAreaSeed(void* self, void* other, Value* result, int argc, Value** args) {
+    const auto value = reinterpret_cast<Script>(imageBase + kAreaGetSeed)(self, other, result, argc, args);
+    const auto replaySeed = ReplaySeed();
+    if (replaySeed && combatWorldRequested) {
+        const auto seed = ReadNumber(value);
+        const auto world = ReadNumber(GlobalVariable(kWorldIndex));
+        const auto runSeed = ReadNumber(GlobalVariable(kWorldRunSeed));
+        if (seed && world && runSeed) {
+            // scr_gen_goto_area writes the destination to obj_areas before generating the tiles.
+            using ReadInstanceArray = bool (*)(int, int, int, Value*);
+            constexpr int areaController = 55;
+            constexpr int areaIndex = 0xA88;
+            Value roomId{};
+            const auto read = reinterpret_cast<ReadInstanceArray>(imageBase + kReadInstanceArray);
+            const auto area = read(areaController, areaIndex, std::numeric_limits<int>::min(), &roomId)
+                ? ReadNumber(&roomId) : std::nullopt;
+            double usedSeed = *seed;
+            if (!firstCombatAreaGenerated) {
+                startingArea = area.value_or(-1);
+                startingWorld = *world;
+                usedSeed = replaySeed;
+                firstCombatAreaGenerated = true;
+            } else if (area && *area >= 0 && *area <= 2147483647 && *world >= 0 && *world <= 2147483647) {
+                usedSeed = *area == startingArea && *world == startingWorld ? replaySeed :
+                    voidigo::SeedForArea(replaySeed, static_cast<std::uint32_t>(*world), static_cast<std::uint32_t>(*area));
+            }
+            *value = Value{};
+            value->real = usedSeed;
+            observedAreaSeed = usedSeed;
+            char message[155]{};
+            std::snprintf(message, sizeof(message), "Combat world %.0f generated with area seed %.0f (run seed %.0f, area %.0f).",
+                          *world, usedSeed, *runSeed, area.value_or(-1));
+            Trace(message);
+        }
+    }
+    return value;
+}
+
 int PlayerSlot(const Value* value) {
     if (!value) {
         return -1;
@@ -444,15 +585,20 @@ Value* GenerateLocalWorld(void* self, void* other, Value* result, int argc, Valu
 }
 
 void UpdateSteamTest();
+bool AdvanceSharedFrame(void* self, void* other);
 
 Value* UpdateLocalWorld(void* self, void* other, Value* result, int argc, Value** args) {
     const auto value = reinterpret_cast<Script>(imageBase + kUpdateNetcode)(self, other, result, argc, args);
+    if (sharedLocalSlot >= 0 && localWorldStarted && !AdvanceSharedFrame(self, other)) {
+        return value;
+    }
     if (steamMovementRun && localWorldStarted) {
         UpdateSteamTest();
     }
-    static unsigned campFrames = 0;
     if (localWorldStarted && Options().twoActors && Options().combatTest && campFrames < 120 && ++campFrames == 120) {
         combatWorldRequested = true;
+        firstCombatAreaGenerated = false;
+        observedAreaSeed = 0;
         Trace("Entering a combat run through the native co-op portal transition.");
         RequestTwoActors();
         Value ignored{};
@@ -488,22 +634,38 @@ Value* ObservePlayerSpawn(void* self, void* other, Value* result, int argc, Valu
     return value;
 }
 
-bool ApplyMovement(void* controls, int slot, const voidigo::InputState& input) {
-    // These are the per-player direction arrays filled by scr_ctrls_logic and read by scr_ctrls_run.
+bool ApplyControls(void* controls, int slot, const voidigo::InputState& input, const voidigo::InputState* previous = nullptr) {
+    // Per-player fields populated by scr_ctrls_logic, with direction fields first for the movement-only test.
     constexpr struct {
         std::size_t variable;
         voidigo::Action action;
-    } directions[] = {
+        bool pressed = false;
+    } bindings[] = {
         {0x1922, voidigo::Action::Left},
         {0x357F, voidigo::Action::Right},
         {0x3DA3, voidigo::Action::Up},
         {0x0D3D, voidigo::Action::Down},
+        {0x3770, voidigo::Action::Fire},
+        {0x3784, voidigo::Action::Fire, true},
+        {0x1B2F, voidigo::Action::Melee},
+        {0x1B64, voidigo::Action::Melee, true},
+        {0x34E3, voidigo::Action::Reload},
+        {0x3523, voidigo::Action::Reload, true},
+        {0x0D23, voidigo::Action::Dodge},
+        {0x0D21, voidigo::Action::Dodge, true},
+        {0x391B, voidigo::Action::Sprint},
+        {0x391C, voidigo::Action::Sprint, true},
+        {0x42D4, voidigo::Action::Ability, true},  // The shipped Q binding switches weapons.
+        {0x3DDA, voidigo::Action::Interact},
+        {0x3DD9, voidigo::Action::Interact, true},
+        {0x07F8, voidigo::Action::Map, true},
     };
     using ArrayItem = Value* (*)(Value*, int);
     const auto arrayItem = reinterpret_cast<ArrayItem>(imageBase + kWritableArrayItem);
-    Value* items[std::size(directions)]{};
-    for (std::size_t i = 0; i < std::size(directions); ++i) {
-        auto* array = InstanceVariable(controls, directions[i].variable);
+    const auto count = previous ? std::size(bindings) : 4;
+    Value* items[std::size(bindings)]{};
+    for (std::size_t i = 0; i < count; ++i) {
+        auto* array = InstanceVariable(controls, bindings[i].variable);
         if (!array || (array->kind & kKindMask) != 2 || !array->pointer) {
             return false;
         }
@@ -512,9 +674,12 @@ bool ApplyMovement(void* controls, int slot, const voidigo::InputState& input) {
             return false;
         }
     }
-    for (std::size_t i = 0; i < std::size(directions); ++i) {
+    for (std::size_t i = 0; i < count; ++i) {
+        const auto mask = static_cast<std::uint16_t>(bindings[i].action);
+        const bool held = (input.buttons & mask) != 0;
+        const bool wasHeld = previous && (previous->buttons & mask) != 0;
         *items[i] = Value{};
-        items[i]->real = (input.buttons & static_cast<std::uint16_t>(directions[i].action)) != 0;
+        items[i]->real = held && (!bindings[i].pressed || !wasHeld);
     }
     return true;
 }
@@ -522,46 +687,128 @@ bool ApplyMovement(void* controls, int slot, const voidigo::InputState& input) {
 struct ActorPosition {
     int id = 0;
     double x = 0;
+    double y = 0;
+    const void* instance = nullptr;
 };
 
-ActorPosition ReadActorX(int slot) {
+ActorPosition ReadActorPosition(int slot) {
     auto* players = GlobalVariable(kPlayerInstances);
     if (!players || (players->kind & kKindMask) != 2 || !players->pointer) {
         return {};
     }
     using ReadArrayItem = const Value* (__thiscall *)(Value*, int);
-    const auto* entry = reinterpret_cast<ReadArrayItem>(imageBase + kReadArrayItem)(players, slot);
-    if (!entry) {
-        return {};
-    }
-    const auto kind = entry->kind & kKindMask;
-    if (!IsNumeric(*entry) && kind != 7 && kind != 10) {
-        return {};
-    }
-    const auto id = IsNumeric(*entry) ? entry->real : static_cast<double>(entry->integer);
+    const auto value = ReadNumber(reinterpret_cast<ReadArrayItem>(imageBase + kReadArrayItem)(players, slot));
     // GameMaker distinguishes instance IDs from object indices at 100000.
-    if (!(id >= 100000 && id <= std::numeric_limits<int>::max())) {
+    if (!value || *value < 100000 || *value > std::numeric_limits<int>::max()) {
         return {};
     }
+    const auto id = static_cast<int>(*value);
     using FindInstance = const void* (*)(int);
-    const auto* actor = reinterpret_cast<FindInstance>(imageBase + kFindInstanceById)(static_cast<int>(id));
+    const auto* actor = reinterpret_cast<FindInstance>(imageBase + kFindInstanceById)(id);
     if (!actor) {
         return {};
     }
     using ReadBuiltinVariable = bool (*)(const void*, int, int, Value*);
     const auto read = reinterpret_cast<ReadBuiltinVariable>(imageBase + kReadBuiltinVariable);
-    const auto index = *reinterpret_cast<const int*>(imageBase + kBuiltinXIndex);
+    constexpr std::uintptr_t kBuiltinYIndex = 0x03C6A7A4;
+    constexpr int arrayIndex = std::numeric_limits<int>::min();
+    const auto xIndex = *reinterpret_cast<const int*>(imageBase + kBuiltinXIndex);
+    const auto yIndex = *reinterpret_cast<const int*>(imageBase + kBuiltinYIndex);
     Value x{};
-    if (!read(actor, index, std::numeric_limits<int>::min(), &x) || !IsNumeric(x) || !std::isfinite(x.real)) {
+    Value y{};
+    if (!read(actor, xIndex, arrayIndex, &x) || !read(actor, yIndex, arrayIndex, &y) || !IsNumeric(x) ||
+        !IsNumeric(y) || !std::isfinite(x.real) || !std::isfinite(y.real)) {
         return {};
     }
-    return {static_cast<int>(id), x.real};
+    return {id, x.real, y.real, actor};
+}
+
+Value* ObservePlayerDodge(void* self, void* other, Value* result, int argc, Value** args) {
+    if (Options().dodgeTest && localWorldStarted && combatWorldRequested && self == ReadActorPosition(1).instance) {
+        static const bool observed = [] {
+            Trace("Slot 1 entered Voidigo's native dodge event.");
+            return true;
+        }();
+        (void)observed;
+    }
+    return reinterpret_cast<Script>(imageBase + kPlayerOnDodge)(self, other, result, argc, args);
+}
+
+Value* UpdatePlayerAim(void* self, void* other, Value* result, int argc, Value** args) {
+    const auto aim = reinterpret_cast<Script>(imageBase + kControlAim);
+    const auto slot = argc == 1 && args ? PlayerSlot(args[0]) : -1;
+    if (slot < 0 || !combatWorldRequested || !CoopIsEnabled() || (sharedLocalSlot < 0 && !Options().aimTest)) {
+        return aim(self, other, result, argc, args);
+    }
+    constexpr voidigo::InputState testAim[]{{0, voidigo::kAimLimit, 0}, {0, 0, -voidigo::kAimLimit}};
+    // The local controller link may be empty when the shared run supplies a slot instead of a device.
+    constexpr std::size_t kControlActor = 0x12B6;
+    auto* actorIds = InstanceVariable(self, kControlActor);
+    const auto actor = ReadActorPosition(slot);
+    Value* actorEntry = nullptr;
+    Value previousActor{};
+    if (actor.id && actorIds && (actorIds->kind & kKindMask) == 2 && actorIds->pointer) {
+        using ArrayItem = Value* (*)(Value*, int);
+        auto* entry = reinterpret_cast<ArrayItem>(imageBase + kWritableArrayItem)(actorIds, slot);
+        if (entry && (ReadNumber(entry) || (entry->kind & kKindMask) == 5)) {
+            actorEntry = entry;
+            previousActor = *entry;
+            *entry = Value{};
+            entry->real = actor.id;
+        }
+    }
+    if (!actorEntry) {
+        return aim(self, other, result, argc, args);
+    }
+    currentAim = sharedLocalSlot >= 0 ? &sharedFrame[slot] : &testAim[slot];
+    currentAimSlot = slot;
+    const auto value = aim(self, other, result, argc, args);
+    *actorEntry = previousActor;
+    currentAim = nullptr;
+    currentAimSlot = -1;
+    return value;
+}
+
+template <bool useStick>
+bool AimMode(Value* flag) {
+    if (currentAim && IsNumeric(*flag)) {
+        // The script reuses these booleans later, so route this slot consistently through the native stick aim path.
+        *flag = Value{};
+        flag->real = useStick;
+        return useStick;
+    }
+    return reinterpret_cast<bool (*)(Value*)>(imageBase + kValueIsTrue)(flag);
+}
+
+template <bool horizontal>
+Value* AimAxis(void* self, void* other, Value* result, int argc, int index, Value** args) {
+    if (!currentAim) {
+        return reinterpret_cast<Builtin>(imageBase + kCallBuiltin)(self, other, result, argc, index, args);
+    }
+    *result = Value{};
+    result->real = static_cast<double>(horizontal ? currentAim->aimX : currentAim->aimY) / voidigo::kAimLimit;
+    if (Options().aimTest && result->real != 0 && currentAimSlot == (horizontal ? 0 : 1)) {
+        static const bool observed = [] {
+            Trace(horizontal ? "Slot 0 read its test aim through Voidigo's native right-stick path."
+                             : "Slot 1 read its test aim through Voidigo's native right-stick path.");
+            return true;
+        }();
+        (void)observed;
+    }
+    return result;
 }
 
 Value* UpdatePlayerMovement(void* self, void* other, Value* result, int argc, Value** args) {
     const auto value = reinterpret_cast<Script>(imageBase + kControlLogic)(self, other, result, argc, args);
-    if (!combatWorldRequested || argc != 1 || !args || PlayerSlot(args[0]) != 1 ||
-        !CoopIsEnabled()) {
+    const auto slot = argc == 1 && args ? PlayerSlot(args[0]) : -1;
+    if (sharedLocalSlot >= 0 && localWorldStarted && slot >= 0) {
+        if (!ApplyControls(self, slot, sharedFrame[slot], &previousSharedFrame[slot])) {
+            // Some transitions construct the direction arrays before the action arrays.
+            ApplyControls(self, slot, sharedFrame[slot]);
+        }
+        return value;
+    }
+    if (!combatWorldRequested || slot != 1 || !CoopIsEnabled()) {
         return value;
     }
     if (steamMovementRun) {
@@ -569,7 +816,7 @@ Value* UpdatePlayerMovement(void* self, void* other, Value* result, int argc, Va
             static_cast<std::uint16_t>(voidigo::Action::Right) | static_cast<std::uint16_t>(voidigo::Action::Up) |
             static_cast<std::uint16_t>(voidigo::Action::Down);
         static bool loggedMovement = false;
-        const bool applied = ApplyMovement(self, 1, peerControls);
+        const bool applied = ApplyControls(self, 1, peerControls);
         if (!loggedMovement && (peerControls.buttons & movementButtons) != 0 && applied) {
             Trace("Applied Steam movement input to slot 1 in the combat run.");
             loggedMovement = true;
@@ -581,6 +828,7 @@ Value* UpdatePlayerMovement(void* self, void* other, Value* result, int argc, Va
     }
     static unsigned frames = 0;
     static ActorPosition start[2]{};
+    static voidigo::InputState previous{};
     if (frames >= 181) {
         return value;
     }
@@ -592,20 +840,41 @@ Value* UpdatePlayerMovement(void* self, void* other, Value* result, int argc, Va
     if (frames < 181) {
         input.buttons = static_cast<std::uint16_t>(voidigo::Action::Right);
     }
-    const bool applied = ApplyMovement(self, 1, input);
+    const bool dodgeTest = Options().dodgeTest;
+    if (dodgeTest && frames >= 140 && frames < 145) {
+        input.buttons |= static_cast<std::uint16_t>(voidigo::Action::Dodge);
+    }
+    const bool applied = ApplyControls(self, 1, input, dodgeTest ? &previous : nullptr);
+    previous = input;
+    if (dodgeTest && frames == 140) {
+        Trace(applied ? "Wrote slot 1's dodge press into the native action arrays."
+                      : "Slot 1's native action arrays were unavailable for the dodge test.");
+    }
     if (frames == 121) {
-        start[0] = ReadActorX(0);
-        start[1] = ReadActorX(1);
+        start[0] = ReadActorPosition(0);
+        start[1] = ReadActorPosition(1);
+        if (ReplaySeed() && start[0].id && start[1].id) {
+            char message[126]{};
+            std::snprintf(message, sizeof(message), "Replay start positions: (%.3f, %.3f) and (%.3f, %.3f).",
+                          start[0].x, start[0].y, start[1].x, start[1].y);
+            Trace(message);
+        }
         Trace(applied ? "Wrote test movement into slot one's native direction arrays."
                       : "Slot one's native direction arrays were unavailable for the movement test.");
     } else if (frames == 181) {
-        const auto first = ReadActorX(0);
-        const auto second = ReadActorX(1);
+        const auto first = ReadActorPosition(0);
+        const auto second = ReadActorPosition(1);
         if (start[0].id && start[1].id && first.id == start[0].id && second.id == start[1].id && first.id != second.id) {
             char message[110]{};
             std::snprintf(message, sizeof(message), "Test movement world X displacement: slot 0 %+.2f, slot 1 %+.2f.",
                           first.x - start[0].x, second.x - start[1].x);
             Trace(message);
+            if (ReplaySeed()) {
+                char positions[126]{};
+                std::snprintf(positions, sizeof(positions), "Replay end positions: (%.3f, %.3f) and (%.3f, %.3f).",
+                              first.x, first.y, second.x, second.y);
+                Trace(positions);
+            }
         } else {
             Trace("Could not sample both player positions throughout the movement test.");
         }
@@ -616,20 +885,37 @@ Value* UpdatePlayerMovement(void* self, void* other, Value* result, int argc, Va
 
 Value* FollowLocalPlayer(void* self, void* other, Value* result, int argc, Value** args) {
     const auto follow = reinterpret_cast<Script>(imageBase + kViewFollow);
-    const auto slot = Options().cameraSlot;
+    const auto slot = sharedLocalSlot >= 0 ? sharedLocalSlot : Options().cameraSlot;
     if (slot < 0 || argc != 6 || !args || !localWorldStarted || !CoopIsEnabled()) {
         return follow(self, other, result, argc, args);
     }
-    // The original function resolves and validates this index against its player instance array.
-    Value selected{};
-    selected.real = slot;
-    Value* localArgs[6]{&selected, args[1], args[2], args[3], args[4], args[5]};
-    static const bool traced = [] {
-        Trace("Testing a player-local camera target in the co-op camera script.");
-        return true;
-    }();
-    (void)traced;
+    const auto actor = ReadActorPosition(slot);
+    if (!actor.id) {
+        return follow(self, other, result, argc, args);
+    }
+    // Keep the original viewport index. Replace the averaged co-op target coordinates.
+    Value x{};
+    Value y{};
+    x.real = actor.x;
+    y.real = actor.y;
+    Value* localArgs[6]{args[0], &x, &y, args[3], args[4], args[5]};
+    static bool traced[2]{};
+    if (!traced[slot]) {
+        char message[120]{};
+        std::snprintf(message, sizeof(message), "Testing a player-local camera target in the co-op camera script for slot %d.", slot);
+        Trace(message);
+        traced[slot] = true;
+    }
     return follow(self, other, result, argc, localArgs);
+}
+
+Value* ReboundPlayer(void* self, void* other, Value* result, int argc, Value** args) {
+    if (sharedLocalSlot >= 0 && combatWorldRequested) {
+        // The local co-op GUI pulls characters back inside its viewport. Each PC now has a different viewport.
+        *result = Value{};
+        return result;
+    }
+    return reinterpret_cast<Script>(imageBase + kCoopRebound)(self, other, result, argc, args);
 }
 
 Value* UpdateTitle(void* self, void* other, Value* result, int argc, Value** args) {
@@ -692,8 +978,18 @@ voidigo::InputState ReadFocusedControls() {
     RECT client{};
     POINT cursor{};
     if (GetClientRect(window, &client) && GetCursorPos(&cursor) && ScreenToClient(window, &cursor)) {
-        state.aimX = RelativeAim(cursor.x, client.right);
-        state.aimY = RelativeAim(cursor.y, client.bottom);
+        if (sharedLocalSlot >= 0) {
+            const auto x = static_cast<double>(cursor.x) * 2 - client.right;
+            const auto y = static_cast<double>(cursor.y) * 2 - client.bottom;
+            const auto length = std::hypot(x, y);
+            if (length >= 1) {
+                state.aimX = static_cast<std::int16_t>(std::lround(x * voidigo::kAimLimit / length));
+                state.aimY = static_cast<std::int16_t>(std::lround(y * voidigo::kAimLimit / length));
+            }
+        } else {
+            state.aimX = RelativeAim(cursor.x, client.right);
+            state.aimY = RelativeAim(cursor.y, client.bottom);
+        }
     }
     return state;
 }
@@ -709,11 +1005,243 @@ struct SteamTest {
     bool receivedInput = false;
     bool receivedAction = false;
     bool openInvite = false;
+    std::uint32_t pendingSeed = 0;
     voidigo::RemoteInput::Clock::time_point nextInput{};
     voidigo::RemoteInput::Clock::time_point inputDeadline{};
 };
 
 SteamTest steamTest;
+
+void UpdateSharedStart(SteamTest& test) {
+    const bool host = test.mode == SteamMode::Host;
+    auto& session = *test.session;
+    if (host && !test.pendingSeed) {
+        const auto generated = static_cast<std::uint32_t>(std::random_device{}()) & 0x7FFFFFFFu;
+        test.pendingSeed = generated ? generated : 1;
+        session.SendRunPacket(voidigo::EncodeSeed({voidigo::SeedPhase::Offer, test.pendingSeed}));
+        inviteMenuText = "PREPARING SHARED RUN...";
+    }
+    const auto packet = session.ReadRunPacket();
+    if (!packet) {
+        return;
+    }
+    const auto message = voidigo::DecodeSeed(*packet);
+    if (!message) {
+        throw std::runtime_error("Received an invalid shared run seed packet.");
+    }
+    if (!host && message->phase == voidigo::SeedPhase::Offer && !test.pendingSeed) {
+        test.pendingSeed = message->seed;
+        session.SendRunPacket(voidigo::EncodeSeed({voidigo::SeedPhase::Accept, test.pendingSeed}));
+        inviteMenuText = "PREPARING SHARED RUN...";
+        return;
+    }
+    const auto expected = host ? voidigo::SeedPhase::Accept : voidigo::SeedPhase::Begin;
+    if (message->phase != expected || message->seed != test.pendingSeed) {
+        throw std::runtime_error("The peer did not confirm the requested shared run seed.");
+    }
+    if (host) {
+        session.SendRunPacket(voidigo::EncodeSeed({voidigo::SeedPhase::Begin, test.pendingSeed}));
+    }
+    sharedSeed = test.pendingSeed;
+    sharedLocalSlot = host ? 0 : 1;
+    Trace(host ? "Shared run agreed. This PC owns slot 0." : "Shared run agreed. This PC owns slot 1.");
+}
+
+std::uint32_t SharedStateDigest() {
+    // Sample simulation coordinates rather than comparing local instance IDs or camera state.
+    std::uint32_t digest = 2166136261u;
+    const auto append = [&digest](std::uint32_t value) {
+        for (int shift = 0; shift < 32; shift += 8) {
+            digest = (digest ^ ((value >> shift) & 0xFF)) * 16777619u;
+        }
+    };
+    const auto quantize = [](double coordinate) {
+        return static_cast<std::uint32_t>(std::llround(std::clamp(coordinate, -1000000.0, 1000000.0) * 1000));
+    };
+    append(quantize(ReadNumber(GlobalVariable(kWorldIndex)).value_or(-1)));
+    append(firstCombatAreaGenerated);
+    append(static_cast<std::uint32_t>(std::clamp(observedAreaSeed, 0.0, 4294967295.0)));
+    for (int slot = 0; slot < 2; ++slot) {
+        const auto actor = ReadActorPosition(slot);
+        append(actor.id != 0);
+        append(quantize(actor.x));
+        append(quantize(actor.y));
+    }
+    return digest;
+}
+
+bool ApplySharedFrame() {
+    const auto inputs = sharedInputs.Advance();
+    if (!inputs) {
+        return false;
+    }
+    previousSharedFrame = sharedFrame;
+    sharedFrame = *inputs;
+    return true;
+}
+
+void ReplayPassage(void* self, void* other) {
+    constexpr int areaPassageObject = 47;
+    constexpr std::size_t destinationVariable = 0x90C;
+    using FindInstances = int (*)(void*, void**, void**, int);
+    using NextInstance = bool (*)(void*, void**, void**);
+    using EndSearch = void (*)(void*, void**, void**);
+    const auto find = reinterpret_cast<FindInstances>(imageBase + kFindInstances);
+    const auto next = reinterpret_cast<NextInstance>(imageBase + kNextInstance);
+    const auto end = reinterpret_cast<EndSearch>(imageBase + kEndInstanceSearch);
+    std::array<void*, 4> iterator{};
+    void* instance = self;
+    void* context = other;
+    void* passage = nullptr;
+    Value destination{};
+    if (find(iterator.data(), &instance, &context, areaPassageObject) > 0) {
+        do {
+            const auto* entry = InstanceVariable(instance, destinationVariable);
+            const auto target = ReadNumber(entry);
+            if (target && *target >= 0) {
+                passage = instance;
+                destination = *entry;
+                break;
+            }
+        } while (next(iterator.data(), &instance, &context));
+    }
+    end(iterator.data(), &instance, &context);
+    if (!passage) {
+        Trace("Shared replay found no connected passage in the starting area.");
+        return;
+    }
+    Value ignored{};
+    ignored.kind = 5;
+    auto* mode = reinterpret_cast<Value*>(imageBase + kPassageMode);
+    Value* args[]{&destination, mode};
+    Trace("Shared replay is entering a connected area through the native passage routine.");
+    reinterpret_cast<Script>(imageBase + kGotoArea)(passage, other, &ignored, 2, args);
+    Trace("The native passage routine returned to the shared replay.");
+}
+
+bool AdvanceReplayFrame(void* self, void* other) {
+    const auto frame = sharedInputs.NextFrame();
+    std::array<voidigo::InputState, 2> inputs{};
+    if (frame >= 250) {
+        inputs[0].aimX = voidigo::kAimLimit;
+        inputs[1].aimY = -voidigo::kAimLimit;
+    }
+    if (frame >= 250 && frame < 295) {
+        inputs[0].buttons = static_cast<std::uint16_t>(voidigo::Action::Down);
+    }
+    if (frame >= 250 && frame < 310) {
+        inputs[1].buttons = static_cast<std::uint16_t>(voidigo::Action::Right);
+    }
+    if (frame >= 275 && frame < 280) {
+        inputs[1].buttons |= static_cast<std::uint16_t>(voidigo::Action::Dodge);
+    }
+    if (frame >= 330 && frame < 345) {
+        inputs[0].buttons = inputs[1].buttons = static_cast<std::uint16_t>(voidigo::Action::Fire);
+    }
+    if (frame >= 610 && frame < 655) {
+        inputs[0].buttons = static_cast<std::uint16_t>(voidigo::Action::Left);
+        inputs[1].buttons = static_cast<std::uint16_t>(voidigo::Action::Up);
+    }
+    for (int slot = 0; slot < 2; ++slot) {
+        sharedInputs.Queue(slot, {frame + voidigo::RunInputs::kDelay, inputs[slot]});
+    }
+    if (voidigo::IsCheckpointFrame(frame) && frame <= 720) {
+        const auto first = ReadActorPosition(0);
+        const auto second = ReadActorPosition(1);
+        char message[160]{};
+        std::snprintf(message, sizeof(message), "Shared replay frame %lu (%08lX): (%.3f, %.3f) and (%.3f, %.3f).",
+                      static_cast<unsigned long>(frame), static_cast<unsigned long>(SharedStateDigest()),
+                      first.x, first.y, second.x, second.y);
+        Trace(message);
+    }
+    if (frame == 480) {
+        ReplayPassage(self, other);
+    }
+    return ApplySharedFrame();
+}
+
+bool AdvanceSharedFrame(void* self, void* other) {
+    if (Options().replayPlayer >= 0) {
+        return AdvanceReplayFrame(self, other);
+    }
+    auto* const session = steamTest.session;
+    try {
+        if (!session || !session->PeerStillPresent()) {
+            throw std::runtime_error("The peer left the shared run.");
+        }
+        const auto frame = sharedInputs.NextFrame();
+        std::optional<voidigo::RunCheckpoint> localCheckpoint;
+        if (voidigo::IsCheckpointFrame(frame)) {
+            localCheckpoint = voidigo::RunCheckpoint{frame, SharedStateDigest()};
+            session->SendRunPacket(voidigo::EncodeCheckpoint(*localCheckpoint));
+        }
+        const auto localInput = combatWorldRequested ? ReadFocusedControls() : voidigo::InputState{};
+        const voidigo::InputFrame outgoing{frame + voidigo::RunInputs::kDelay, localInput};
+        if (!sharedInputs.Queue(sharedLocalSlot, outgoing)) {
+            throw std::runtime_error("Could not queue the local simulation frame.");
+        }
+        session->SendRunPacket(voidigo::EncodeInput(outgoing));
+
+        const auto deadline = voidigo::RemoteInput::Clock::now() + std::chrono::seconds(3);
+        do {
+            for (int n = 0; n < 16; ++n) {
+                const auto received = session->ReadRunPacket();
+                if (!received) {
+                    break;
+                }
+                if (const auto checkpoint = voidigo::DecodeCheckpoint(*received)) {
+                    if (peerCheckpoint || !voidigo::IsCheckpointFrame(checkpoint->frame) ||
+                        checkpoint->frame - frame > voidigo::RunInputs::kDelay) {
+                        throw std::runtime_error("The peer sent an unexpected run checkpoint.");
+                    }
+                    peerCheckpoint = checkpoint;
+                    continue;
+                }
+                const auto decoded = voidigo::DecodeInput(*received);
+                if (!decoded || !sharedInputs.Queue(1 - sharedLocalSlot, *decoded)) {
+                    throw std::runtime_error("The peer sent an unexpected simulation frame.");
+                }
+            }
+            if (localCheckpoint && peerCheckpoint) {
+                if (localCheckpoint->frame != peerCheckpoint->frame || localCheckpoint->digest != peerCheckpoint->digest) {
+                    char message[120]{};
+                    std::snprintf(message, sizeof(message), "Shared run diverged at simulation frame %lu (local %08lX, peer %08lX).",
+                                  static_cast<unsigned long>(frame), static_cast<unsigned long>(localCheckpoint->digest),
+                                  static_cast<unsigned long>(peerCheckpoint->digest));
+                    throw std::runtime_error(message);
+                }
+                localCheckpoint.reset();
+                peerCheckpoint.reset();
+            }
+            if (!localCheckpoint && ApplySharedFrame()) {
+                return true;
+            }
+            session->PumpCallbacks();
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        } while (voidigo::RemoteInput::Clock::now() < deadline);
+        throw std::runtime_error("The shared run timed out waiting for the peer's simulation frame.");
+    } catch (const std::exception& error) {
+        Trace(error.what());
+    }
+
+    delete steamTest.session;
+    steamTest = SteamTest{};
+    sharedInputs = voidigo::RunInputs{};
+    sharedFrame = {};
+    previousSharedFrame = {};
+    peerCheckpoint.reset();
+    sharedSeed = 0;
+    sharedLocalSlot = -1;
+    localWorldStarted = false;
+    combatWorldRequested = false;
+    campFrames = 0;
+    inviteMenuText = "SHARED RUN ENDED  |  [I] INVITE FRIEND";
+    Value room{};
+    room.real = kMultiplayerMenu;
+    Value ignored{};
+    reinterpret_cast<KeyboardBuiltin>(imageBase + kRoomGoto)(&ignored, self, other, 1, &room);
+    return false;
+}
 
 void UpdateSteamTest() {
     auto& test = steamTest;
@@ -725,7 +1253,12 @@ void UpdateSteamTest() {
             throw std::invalid_argument("Choose exactly one Steam test mode and use a decimal lobby ID.");
         }
         if (!test.session) {
-            const char* protocol = test.mode == SteamMode::Check ? voidigo::kProtocolValue : voidigo::kGameInputProtocolValue;
+            const char* protocol = voidigo::kGameInputProtocolValue;
+            if (test.mode == SteamMode::Check) {
+                protocol = voidigo::kProtocolValue;
+            } else if (Options().sharedRun) {
+                protocol = voidigo::kSharedRunProtocolValue;
+            }
             test.session = new voidigo::SteamSession(true, protocol);
             if (test.mode == SteamMode::Join) {
                 test.session->BeginJoin(test.lobby);
@@ -774,6 +1307,13 @@ void UpdateSteamTest() {
                 test.inputDeadline = now + std::chrono::seconds(15);
                 test.transferReady = true;
                 inviteMenuText = "CONNECTED  |  PRESS WASD TO TEST INPUT";
+            }
+            if (Options().sharedRun) {
+                if (now >= test.inputDeadline || !session->PeerStillPresent()) {
+                    throw std::runtime_error("The peer did not finish preparing the shared run.");
+                }
+                UpdateSharedStart(test);
+                return;
             }
             if (now < test.inputDeadline && session->PeerStillPresent()) {
                 if (now >= test.nextInput) {
@@ -845,6 +1385,9 @@ Value* CheckLocalTest(void* self, void* other, Value* result, int argc, int inde
             result->real = 1;
             Trace("Starting the host combat movement test after the Steam handshake.");
         }
+        if (sharedLocalSlot >= 0 && !localWorldStarted) {
+            result->real = 1;
+        }
         return result;
     }
     static unsigned frames = 0;
@@ -870,11 +1413,15 @@ Value* LoadLocalTest(void* self, void* other, Value* result, int argc, Value** a
     const auto value = reinterpret_cast<Script>(imageBase + kLoadSave)(self, other, result, argc, args);
     tracingLocalSave = false;
     Trace("Local Test returned from scr_save_file_load.");
-    if (Options().isolatedProfile && (Options().localTest || steamMovementRun)) {
+    if (Options().isolatedProfile && (Options().localTest || steamMovementRun || sharedLocalSlot >= 0)) {
         Trace("Local Test is applying the ordinary save menu's world reset.");
         Value resetResult{};
         resetResult.kind = 5;
         localWorldStarted = true;
+        if (Options().replayPlayer >= 0) {
+            sharedSeed = Options().replaySeed;
+            sharedLocalSlot = Options().replayPlayer;
+        }
         RequestTwoActors();
         reinterpret_cast<Script>(imageBase + kWorldReset)(self, other, &resetResult, 0, nullptr);
         Trace("Local Test returned from scr_world_reset.");
@@ -905,10 +1452,20 @@ void InstallMenuInput() {
     RedirectCall(imageBase, 0x00A3BAF4, kFindInstances, reinterpret_cast<std::uintptr_t>(&FindSaveInstances));
     RedirectCall(imageBase, 0x02EBEA8C, kTitleStepScript, reinterpret_cast<std::uintptr_t>(&UpdateTitle));
     RedirectCall(imageBase, 0x004F6185, kViewFollow, reinterpret_cast<std::uintptr_t>(&FollowLocalPlayer));
+    RedirectCall(imageBase, 0x028E68E8, kCoopRebound, reinterpret_cast<std::uintptr_t>(&ReboundPlayer));
     RedirectCall(imageBase, 0x00C95913, kPlayerSpawn, reinterpret_cast<std::uintptr_t>(&ObservePlayerSpawn));
     RedirectCall(imageBase, 0x02D786E8, kGenerateWorld, reinterpret_cast<std::uintptr_t>(&GenerateLocalWorld));
     RedirectCall(imageBase, 0x02D3335D, kUpdateNetcode, reinterpret_cast<std::uintptr_t>(&UpdateLocalWorld));
     RedirectCall(imageBase, 0x0052DF37, kControlLogic, reinterpret_cast<std::uintptr_t>(&UpdatePlayerMovement));
+    RedirectCall(imageBase, 0x0053030C, kControlAim, reinterpret_cast<std::uintptr_t>(&UpdatePlayerAim));
+    RedirectCall(imageBase, 0x0053A3FF, kValueIsTrue, reinterpret_cast<std::uintptr_t>(&AimMode<false>));
+    RedirectCall(imageBase, 0x0053ABE3, kValueIsTrue, reinterpret_cast<std::uintptr_t>(&AimMode<true>));
+    RedirectCall(imageBase, 0x0053B0B6, kCallBuiltin, reinterpret_cast<std::uintptr_t>(&AimAxis<true>));
+    RedirectCall(imageBase, 0x0053B15D, kCallBuiltin, reinterpret_cast<std::uintptr_t>(&AimAxis<false>));
+    RedirectCall(imageBase, 0x026A512A, kPlayerOnDodge, reinterpret_cast<std::uintptr_t>(&ObservePlayerDodge));
+    RedirectCall(imageBase, 0x026A53A7, kPlayerOnDodge, reinterpret_cast<std::uintptr_t>(&ObservePlayerDodge));
+    RedirectCall(imageBase, 0x00B72267, kCallBuiltin, reinterpret_cast<std::uintptr_t>(&RandomizeWorldSeed));
+    RedirectCall(imageBase, 0x00C93A14, kAreaGetSeed, reinterpret_cast<std::uintptr_t>(&ObserveAreaSeed));
 }
 }  // namespace
 

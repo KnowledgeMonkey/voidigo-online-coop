@@ -31,10 +31,12 @@ constexpr int kLobbyCreated = 513;
 constexpr int kReliable = 2;
 constexpr int kChannel = 130;
 constexpr int kInputChannel = 131;
+constexpr int kRunChannel = 132;
 constexpr int kUnreliableNoDelay = 1;
 constexpr char kProtocolKey[] = "voidigo_online_coop_probe";
 constexpr char kProtocolValue[] = "1";
 constexpr char kGameInputProtocolValue[] = "2-input";
+constexpr char kSharedRunProtocolValue[] = "3-run";
 
 // These are the Windows layouts for the two Steamworks call results.
 #pragma pack(push, 8)
@@ -154,6 +156,9 @@ public:
             closeChannel_(networking_, peer_, kChannel);
             if (inputStarted_) {
                 closeChannel_(networking_, peer_, kInputChannel);
+            }
+            if (runStarted_) {
+                closeChannel_(networking_, peer_, kRunChannel);
             }
         }
         if (lobby_) {
@@ -360,6 +365,36 @@ public:
         return peer_ && OtherMember() == peer_;
     }
 
+    void SendRunPacket(const InputPacket& packet) {
+        runStarted_ = true;
+        if (!peer_ || !send_(networking_, peer_, packet.data(), static_cast<std::uint32_t>(packet.size()), kReliable, kRunChannel)) {
+            throw std::runtime_error("Steam could not send the shared run packet.");
+        }
+    }
+
+    std::optional<InputPacket> ReadRunPacket() {
+        for (int attempt = 0; attempt < 16; ++attempt) {
+            std::uint32_t size = 0;
+            if (!available_(networking_, &size, kRunChannel)) {
+                return std::nullopt;
+            }
+            std::array<std::uint8_t, 1200> buffer{};
+            if (size > buffer.size()) {
+                throw std::runtime_error("Steam received an oversized shared run packet.");
+            }
+            SteamId sender = 0;
+            if (!read_(networking_, buffer.data(), static_cast<std::uint32_t>(buffer.size()), &size, &sender, kRunChannel) ||
+                sender != peer_ || size != InputPacket{}.size()) {
+                continue;
+            }
+            InputPacket packet{};
+            std::copy_n(buffer.begin(), packet.size(), packet.begin());
+            runStarted_ = true;
+            return packet;
+        }
+        return std::nullopt;
+    }
+
     InputState PeerInput() const {
         return remoteInput_.Current(RemoteInput::Clock::now());
     }
@@ -495,6 +530,7 @@ private:
     std::chrono::steady_clock::time_point exchangeDeadline_{};
     std::chrono::steady_clock::time_point acknowledgementDeadline_{};
     bool inputStarted_ = false;
+    bool runStarted_ = false;
     std::uint32_t nextSequence_ = 0;
     RemoteInput remoteInput_;
 };

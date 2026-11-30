@@ -6,5 +6,7 @@ if not exist "%preview%\voidigo.exe" (
     pause
     exit /b 1
 )
-start "" /D "%preview%" "%preview%\voidigo.exe" --voidigo-coop-steam-menu
+set "mode=--voidigo-coop-steam-menu"
+if /I "%~1"=="shared-run" set "mode=--voidigo-coop-shared-run"
+start "" /D "%preview%" "%preview%\voidigo.exe" %mode%
 exit /b %ERRORLEVEL%

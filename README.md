@@ -2,7 +2,7 @@
 
 Unofficial Windows mod project for native two-player online co-op in Voidigo. The goal is for two friends to run Voidigo on separate PCs, join through Steam, use their own keyboard and mouse, and each see a camera that follows their own character.
 
-**Status · Developer preview.** The in-game menu can create a Steam lobby and request Steam’s Invite Friend overlay. The isolated combat test spawned both players and moved slot 1 independently using a test input frame. Live invite acceptance, independent views across PCs, and shared combat are still being verified.
+**Status · Developer preview.** The in-game Steam invite menu can start an experimental shared run. Each PC gets a player slot, agrees on a seed, and uses the same numbered input frames. End-to-end online play and a full campaign are still being verified.
 
 ## What works today
 
@@ -13,8 +13,9 @@ Unofficial Windows mod project for native two-player online co-op in Voidigo. Th
 | Steam invites | The host preview registered the Steam lobby-join listener, created a friends-only lobby, and requested the enabled Steam overlay’s lobby invite dialog. Accepting an invite on a second PC is pending. |
 | Steam peer transport | A live two-account test completed the handshake between the in-game host and the Windows guest tool. The host decoded an input frame and recorded a keyboard action from the guest. Steam reported a direct route for the test. |
 | Two player slots | The original co-op portal transition spawned both slots in combat. Injecting a rightward test input moved slot 1 by 145 to 166 game units in two runs while slot 0 moved by less than one unit. |
-| Cameras | The runtime reached the hook that selects a player in Voidigo’s camera script. Visual camera independence and the local co-op movement limits still need checking. |
-| Shared gameplay | The host movement test routes the guest’s Steam movement inputs to slot 1. Its live test and synchronization of combat, room changes, and progression remain open. |
+| Cameras | The shared run passes the locally owned character’s coordinates to the game camera. Short deterministic replays completed with each of the two camera targets. Visual verification on separate PCs remains open. |
+| Gameplay inputs | The isolated run verified movement, a native dodge event for slot 1, and separate aim inputs read by the native aim routine. Other actions and combat outcomes need runtime coverage. |
+| Shared gameplay | Two local replays agreed on sampled area seeds and actor positions before and after a native passage transition. The two-PC shared run and campaign progression remain open. |
 
 ## Why the mod needs game changes
 
@@ -64,7 +65,7 @@ The lobby is friends-only and limited to two members. The guest checks the probe
 
 ## Prepare the isolated game preview
 
-Extract `voidigo-steam-invite-preview-win32.zip` from [GitHub Releases](https://github.com/KnowledgeMonkey/voidigo-online-coop/releases) and open PowerShell in the extracted folder. The ZIP includes the compiled mod bridge and the preview setup script. The test copy uses a separate profile at `%LOCALAPPDATA%\vdgcdev`.
+Extract `voidigo-shared-run-preview-win32.zip` from GitHub Releases and open PowerShell in the extracted folder. The ZIP includes the compiled mod bridge and the preview setup script. The test copy uses a separate profile at `%LOCALAPPDATA%\vdgcdev`. [GitHub Releases](https://github.com/KnowledgeMonkey/voidigo-online-coop/releases)
 
 ```powershell
 $game = 'C:/Program Files (x86)/Steam/steamapps/common/Voidigo'
@@ -124,6 +125,25 @@ Start-Process "$preview/voidigo.exe" -WorkingDirectory $preview -ArgumentList '-
 ```
 
 Invite the guest with **I**. After the first valid frame arrives, the host preview starts the two-actor combat test. The guest holds a movement key in their preview once **Connected** appears. The host should see the second character move and `Applied Steam movement input to slot 1 in the combat run.` in the log. This test renders combat on the host’s PC. The guest preview stays in the test menu and sends input during the connection window.
+
+### Experimental shared run
+
+Both players need matching copies of an isolated camp save, the same mod build, and the Steam Overlay enabled. On each PC, open `Launch-Shared-Run.cmd`. Press **I** to invite your friend from the preview menu. For a custom preview path, use the following command.
+
+```powershell
+Start-Process "$preview/voidigo.exe" -WorkingDirectory $preview -ArgumentList '--voidigo-coop-shared-run'
+```
+
+Both clients enter the native two-player combat path after they exchange a run seed. The host controls slot 0 and the guest controls slot 1. Each PC reads its own keyboard and mouse and follows its assigned character. Mouse direction is relative to the window center and feeds Voidigo’s native stick-aim routine. The prototype uses **WASD**, **Shift**, **Space**, **E**, **Q**, **R**, **Tab**, and the two main mouse buttons.
+
+The simulation waits for both inputs for each numbered frame. The first four frames use neutral input. During the run the bridge compares samples of the area and player positions. A frame timeout or divergence ends the session and returns to the preview menu. Full combat synchronization, automatic save matching, and completing a campaign together remain open.
+
+To reproduce the local simulation check, run this command once per player index, closing the preview between runs. Keep the same seed and isolated save. The replay drives both characters, calls the game's native passage routine at frame 480, and moves both characters again in the connected area. Compare the `Shared replay frame` lines for frames 240 through 720.
+
+```powershell
+Start-Process "$preview/voidigo.exe" -WorkingDirectory $preview -ArgumentList '--voidigo-coop-seed=83491','--voidigo-coop-replay-player=0'
+# Run again with --voidigo-coop-replay-player=1.
+```
 
 ## Implementation and acceptance criteria
 

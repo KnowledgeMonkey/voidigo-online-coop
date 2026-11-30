@@ -1,4 +1,5 @@
 #include "peer_input.hpp"
+#include "shared_run.hpp"
 
 #include <cstdlib>
 #include <iostream>
@@ -61,9 +62,56 @@ void TestRemoteInput() {
     const auto expired = leftPeer.Current(start + 253ms);
     Require(expired.buttons == 0 && expired.aimX == 0 && expired.aimY == 0, "A stalled peer left controls held");
 }
+
+void TestSharedRun() {
+    constexpr auto seed = 123456789u;
+    const auto packet = EncodeSeed({SeedPhase::Offer, seed});
+    const auto decoded = DecodeSeed(packet);
+    Require(decoded && decoded->phase == SeedPhase::Offer && decoded->seed == seed, "The run seed did not round-trip");
+    Require(!DecodeSeed(EncodeSeed({SeedPhase::Begin, 0})), "A zero seed was accepted");
+    Require(!DecodeSeed(EncodeSeed({SeedPhase::Accept, 0x80000000u})), "An out-of-range seed was accepted");
+    auto invalid = packet;
+    invalid[4] = 4;
+    Require(!DecodeSeed(invalid), "An unknown run phase was accepted");
+    const auto checkpoint = DecodeCheckpoint(EncodeCheckpoint({360, 0x2091AE42}));
+    Require(checkpoint && checkpoint->frame == 360 && checkpoint->digest == 0x2091AE42,
+            "The run checkpoint did not survive a round trip");
+    Require(!DecodeCheckpoint(packet) && IsCheckpointFrame(240) && !IsCheckpointFrame(239),
+            "The run packet types or checkpoint schedule overlap");
+    const auto areaSeed = SeedForArea(seed, 6, 12);
+    Require(areaSeed > 0 && areaSeed <= 0x7FFFFFFFu && areaSeed != SeedForArea(seed, 6, 13) &&
+            areaSeed != SeedForArea(seed, 7, 12), "The area seed did not depend on the area's identity");
+
+    RunInputs host;
+    RunInputs guest;
+    constexpr auto beginning = RunInputs::kDelay;
+    Require(!host.Queue(0, {0, {kFire}}), "An input was accepted during neutral padding");
+    for (std::uint32_t frame = 0; frame < beginning; ++frame) {
+        const auto hostPair = host.Advance();
+        const auto guestPair = guest.Advance();
+        Require(hostPair && guestPair && (*hostPair)[0].buttons == 0 && (*guestPair)[1].buttons == 0,
+                "Both clients should start with the same neutral padding");
+    }
+    Require(host.Queue(0, {beginning, {kFire}}) && guest.Queue(1, {beginning, {kLeft}}), "Could not queue local input");
+    Require(!host.Advance() && !guest.Advance(), "Simulation advanced without both inputs");
+    Require(host.Queue(1, {beginning + 1, {}}), "A future input was rejected");
+    Require(!host.Advance() && host.NextFrame() == beginning, "Future input was applied to the current frame");
+    Require(host.Queue(1, {beginning, {kLeft}}) && guest.Queue(0, {beginning, {kFire}}), "Could not queue peer input");
+    Require(!host.Queue(1, {beginning, {}}), "A duplicate replaced an accepted input");
+    const auto hostPair = host.Advance();
+    const auto guestPair = guest.Advance();
+    Require(hostPair && guestPair && (*hostPair)[0].buttons == (*guestPair)[0].buttons &&
+            (*hostPair)[1].buttons == (*guestPair)[1].buttons, "The two clients applied different frame orders");
+    Require(!host.Queue(0, {beginning, {kFire}}), "A stale input was accepted");
+    Require(!host.Queue(1, {beginning + 100, {kLeft}}), "A distant input was accepted");
+    Require(host.Queue(0, {beginning + 1, {}}), "Could not queue the next local input");
+    const auto release = host.Advance();
+    Require(release && (*release)[0].buttons == 0 && (*release)[1].buttons == 0, "A short input pulse became held");
+}
 }
 
 int main() {
     TestWireFormat();
     TestRemoteInput();
+    TestSharedRun();
 }
