@@ -2,7 +2,7 @@
 
 Unofficial Windows mod project for native two-player online co-op in Voidigo. The goal is for two friends to run Voidigo on separate PCs, join through Steam, use their own keyboard and mouse, and each see a camera that follows their own character.
 
-**Status · Developer preview.** A native bridge can open the old multiplayer menu and start a one-player run in an isolated profile. The current source also includes in-game Steam lobby and input transport tests and experimental two-player spawn and camera options. Playable two-PC co-op is still pending.
+**Status · Developer preview.** The in-game menu can create a Steam lobby and request Steam’s Invite Friend overlay. The isolated combat test spawned both players and moved slot 1 independently using a test input frame. Live invite acceptance, independent views across PCs, and shared combat are still being verified.
 
 ## What works today
 
@@ -10,10 +10,11 @@ Unofficial Windows mod project for native two-player online co-op in Voidigo. Th
 | --- | --- |
 | Windows build detection | Validates the original x86 executable and game data for Steam build `12315348` by SHA-256. |
 | Steam matchmaking | The standalone probe and the in-game bridge each created and verified a private two-slot lobby under Voidigo App ID `1304680`. |
+| Steam invites | The host preview registered the Steam lobby-join listener, created a friends-only lobby, and requested the enabled Steam overlay’s lobby invite dialog. Accepting an invite on a second PC is pending. |
 | Steam peer transport | A live two-account test completed the handshake between the in-game host and the Windows guest tool. The host decoded an input frame and recorded a keyboard action from the guest. Steam reported a direct route for the test. |
-| Game entry point | A local x86 bridge fixes the retired menu's input lookup. An earlier build of the isolated local test was verified to reach camp with one player. |
-| Two player slots and cameras | An isolated camp test observed only slot zero. The two-actor spawn and player-local camera test are still open. |
-| Shared gameplay | Consuming Steam inputs in the two player slots and synchronizing world state, progression, and combat are open. |
+| Two player slots | The original co-op portal transition spawned both slots in combat. Injecting a rightward test input moved slot 1 by 145 to 166 game units in two runs while slot 0 moved by less than one unit. |
+| Cameras | The runtime reached the hook that selects a player in Voidigo’s camera script. Visual camera independence and the local co-op movement limits still need checking. |
+| Shared gameplay | The host movement test routes the guest’s Steam movement inputs to slot 1. Its live test and synchronization of combat, room changes, and progression remain open. |
 
 ## Why the mod needs game changes
 
@@ -61,14 +62,15 @@ Both players build or download the same probe and run it from their original Voi
 
 The lobby is friends-only and limited to two members. The guest checks the probe's lobby metadata, and both processes accept and read traffic only from the other member. This command-line test is independent of the Voidigo menu.
 
-## Build the isolated game preview
+## Prepare the isolated game preview
 
-The first GitHub ZIP contains the standalone probe and an early menu patch. Build the native bridge from the current source for the following tests. The test copy uses a separate profile at `%LOCALAPPDATA%\vdgcdev`. These commands expect Steam and the installed Windows build listed above.
+Extract `voidigo-steam-invite-preview-win32.zip` from [GitHub Releases](https://github.com/KnowledgeMonkey/voidigo-online-coop/releases) and open PowerShell in the extracted folder. The ZIP includes the compiled mod bridge and the preview setup script. The test copy uses a separate profile at `%LOCALAPPDATA%\vdgcdev`.
 
 ```powershell
 $game = 'C:/Program Files (x86)/Steam/steamapps/common/Voidigo'
 pwsh -NoProfile -File ./Prepare-Preview.ps1 -GamePath $game -CheckOnly
-$bridge = (Resolve-Path './build/win32/GMonitor.dll').Path
+$bridge = (Resolve-Path './GMonitor.dll').Path
+# For a source build, use './build/win32/GMonitor.dll' instead.
 pwsh -NoProfile -File ./Prepare-Preview.ps1 -GamePath $game -BridgePath $bridge -IsolatedProfile
 $preview = (Resolve-Path './.preview/Voidigo').Path
 ```
@@ -85,22 +87,50 @@ Look in the newest `voidigo-coop-bridge-*.log` in the preview directory. The ver
 
 For a two-PC input transport test, close other copies of the preview and substitute `--voidigo-coop-host` for the Steam check on one PC. Use `--voidigo-coop-join=<lobby-id>` on the other PC. The host log reports the ID. Both processes must reach `Steam input transport test completed.` The input stream stays in the multiplayer menu and does not start or control an online run.
 
-The guest can also join using the small Windows guest ZIP from the current prerelease. Extract it, run `Join-Steam-Test.cmd`, and enter the host's lobby ID. It asks for your game folder if Voidigo is installed in a different Steam library. Both players need Steam open, their own copy of Voidigo, and to be Steam friends. Once connected, press **W**, **A**, **S**, **D**, or **Space** to send a keyboard action. In the guest tool, arrow keys send aim samples. The test prints the result after 15 seconds.
+The guest can also run `Join-Steam-Test.cmd` from the extracted download and enter the host's lobby ID. The script asks for your game folder if Voidigo is installed in a different Steam library. Both players need Steam open, their own copy of Voidigo, and to be Steam friends. Once connected, press **W**, **A**, **S**, **D**, or **Space** to send a keyboard action. In the guest tool, arrow keys send aim samples. The test prints the result after 15 seconds.
 
-### Two local actors and camera target
+### In-game Steam invites
+
+Both players need the isolated preview, Steam open, and the Steam Overlay enabled for Voidigo. Open `Launch-Steam-Invite.cmd` in the extracted folder on each PC. If you used a custom preview path, start the preview with the following command after setting `$preview` to that path.
 
 ```powershell
-Start-Process "$preview/voidigo.exe" -WorkingDirectory $preview -ArgumentList '--voidigo-coop-auto-menu','--voidigo-coop-local-test','--voidigo-coop-two-actors','--voidigo-coop-camera=0'
+Start-Process "$preview/voidigo.exe" -WorkingDirectory $preview -ArgumentList '--voidigo-coop-steam-menu'
 ```
 
-Use a separate test save when evaluating gameplay. The local test uses the normal world reset after loading the save. The optional two-actor flag enables the original game’s co-op setting. Run once with `--voidigo-coop-camera=0` and once with `--voidigo-coop-camera=1` to check the two candidate targets. A pass requires both player slots to spawn in camp and the view to follow the selected slot when the actors move apart.
+1. The host presses **I** on **Invite Friend**. The preview creates a two-person, friends-only Steam lobby and opens the invite picker.
+2. The host selects their friend in the Steam Overlay. The guest accepts the invitation in Steam while their preview is open.
+3. Both previews should display **Connected**. Press **W**, **A**, **S**, or **D** during the 15-second packet test. The next test can be started from the menu after it finishes.
+
+The preview calls Steam’s lobby invite dialog and reads the accepted lobby from Steam’s join callback. There is no lobby code to enter in this flow. Steam can also supply `+connect_lobby` when it starts a game, which the preview recognizes if it is the executable being launched. Opening stock Voidigo through Steam normally uses the regular installation, so open the preview first. [Steamworks ISteamFriends](https://partner.steamgames.com/doc/api/ISteamFriends)
+
+### Isolated combat save
+
+The combat tests below require a save that has finished the tutorial and reached camp. Close Voidigo before copying anything. From your regular profile at `%LOCALAPPDATA%\Voidigo`, copy `tutorial.dat` and the `Saves` folder into `%LOCALAPPDATA%\vdgcdev`. Use a test save and preserve any existing files in `vdgcdev` that you want to keep. The invite and input transport tests can run from the multiplayer menu without a combat save.
+
+### Two local actors, movement, and camera target
+
+```powershell
+Start-Process "$preview/voidigo.exe" -WorkingDirectory $preview -ArgumentList '--voidigo-coop-auto-menu','--voidigo-coop-local-test','--voidigo-coop-two-actors','--voidigo-coop-combat-test','--voidigo-coop-movement-test','--voidigo-coop-camera=1'
+```
+
+The test enters camp, then starts combat through the original co-op portal transition. Look for both combat spawn lines and `Test movement world X displacement` in the bridge log. Slot 0 should stay approximately still while slot 1 moves right. Change `--voidigo-coop-camera=1` to `--voidigo-coop-camera=0` to try the other camera target. A camera pass requires observing the view follow the selected player as the two players move apart.
+
+### Two-PC host movement test
+
+The guest starts the in-game Steam invite preview. The host uses an isolated combat save and starts with the movement test flag.
+
+```powershell
+Start-Process "$preview/voidigo.exe" -WorkingDirectory $preview -ArgumentList '--voidigo-coop-host-movement-test'
+```
+
+Invite the guest with **I**. After the first valid frame arrives, the host preview starts the two-actor combat test. The guest holds a movement key in their preview once **Connected** appears. The host should see the second character move and `Applied Steam movement input to slot 1 in the combat run.` in the log. This test renders combat on the host’s PC. The guest preview stays in the test menu and sends input during the connection window.
 
 ## Implementation and acceptance criteria
 
 The first playable milestone is a private two-player run on matching Windows builds.
 
-1. **Steam session.** Wire a friends-only lobby into the game, with a build and protocol check, peer departure handling, and a lobby-to-game transition. First verify the existing transport with two real Steam accounts. Consider [Steam Networking Messages](https://partner.steamgames.com/doc/api/ISteamNetworkingMessages) for Steam Datagram Relay if a supported client interface is available for this build.
-2. **Player ownership.** Find the player-slot mapping in a running session. Read keyboard and mouse actions and aim only for the slot owned by that PC. Apply received input to the remote slot. Test simultaneous movement, aim, fire, and dodge on both keyboards.
+1. **Steam session.** Verify that an invite accepted on the guest PC joins the host lobby automatically. Then verify game compatibility, peer departure, and the lobby-to-game transition on both PCs. A supported newer Steam Networking Messages interface would allow Steam Datagram Relay. [Steam Networking Messages](https://partner.steamgames.com/doc/api/ISteamNetworkingMessages)
+2. **Player ownership.** Verify Steam movement on slot 1 and wire the rest of the input actions. Test simultaneous movement, aim, fire, and dodge on both keyboards.
 3. **Simulation.** Establish one shared run and synchronize its seed, inputs, room transitions, enemy outcomes, damage, and pickups. Validate the surviving input-frame and state-hash routines in two running instances before choosing between lockstep and host-authoritative state.
 4. **Camera.** Select the locally owned player as the camera target on each PC. Test the local-co-op movement clamp and any simulation tied to onscreen entities. Both players must be able to reach opposite sides of a room without the camera pulling or blocking the other player. Their shared world and combat outcomes must remain consistent.
 5. **End-to-end test.** Host and join on separate PCs, complete a combat room, change rooms, verify both views and controls, then exit the lobby from either side. A player release requires this test.
@@ -111,6 +141,7 @@ The first playable milestone is a private two-player run on matching Windows bui
 | --- | --- |
 | `Unsupported voidigo.exe` or `Unsupported data.win` | The preview patch is for Windows Steam build `12315348`. Verify the original game files in Steam if the game was modified. |
 | `SteamAPI_Init failed` | Confirm Steam is signed in and the probe's working directory contains the original `steam_api.dll` and shipped `steam_appid.txt`. |
+| Invite picker does not open | Enable the Steam Overlay for Voidigo, restart the preview, and press **I** again. The bridge log records whether Steam reported that the overlay was available. |
 | Lobby joins but packets time out | Confirm both probes use the same revision and the host command is still running. Report the exact command and error with lobby and account IDs removed. |
 | Preview folder exists | Choose another `-PreviewPath`. The script preserves existing directories. |
 

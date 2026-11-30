@@ -227,6 +227,18 @@ public:
 
     SteamId LobbyId() const { return lobby_; }
 
+    bool OpenInviteDialog() const {
+        if (!lobby_ || !library_.Get<bool (*)(void*)>("SteamAPI_ISteamUtils_IsOverlayEnabled")(utils_)) {
+            return false;
+        }
+        const auto client = library_.Get<void* (*)()>("SteamClient")();
+        const auto user = library_.Get<int (*)()>("SteamAPI_GetHSteamUser")();
+        const auto pipe = library_.Get<int (*)()>("SteamAPI_GetHSteamPipe")();
+        const auto friends = GetUserInterface(client, user, pipe, "SteamAPI_ISteamClient_GetISteamFriends", "SteamFriends015");
+        library_.Get<void (*)(void*, SteamId)>("SteamAPI_ISteamFriends_ActivateGameOverlayInviteDialog")(friends, lobby_);
+        return true;
+    }
+
     void VerifySingleMember() const {
         if (MemberCount() != 1 || Member(0) != localUser_) {
             throw std::runtime_error("The private lobby did not contain the expected account.");

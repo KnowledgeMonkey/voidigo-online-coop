@@ -1,7 +1,10 @@
 #define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
 #include <windows.h>
 #include <shellapi.h>
 
+#include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -39,16 +42,32 @@ constexpr std::uintptr_t kFindInstances = 0x035271D0;
 constexpr std::uintptr_t kWorldReset = 0x00B77990;
 constexpr std::uintptr_t kTitleStepScript = 0x007E1F70;
 constexpr std::uintptr_t kRoomGoto = 0x035437B0;
+constexpr std::uintptr_t kCreateString = 0x03527600;
 constexpr std::uintptr_t kViewFollow = 0x005062B0;
 constexpr std::uintptr_t kPlayerSpawn = 0x0002F100;
 constexpr std::uintptr_t kGenerateWorld = 0x00C92D90;
+constexpr std::uintptr_t kUpdateNetcode = 0x02C7F120;
+constexpr std::uintptr_t kPlayerReset = 0x023B4110;
+constexpr std::uintptr_t kWorldGotoOrder = 0x00B75FB0;
+constexpr std::uintptr_t kPortalOrderArguments = 0x038CB910;
+constexpr std::uintptr_t kControlLogic = 0x00530730;
+constexpr std::uintptr_t kWritableArrayItem = 0x03527E40;
+constexpr std::uintptr_t kReadArrayItem = 0x00005E80;
+constexpr std::uintptr_t kFindInstanceById = 0x03520CE0;
+constexpr std::uintptr_t kReadBuiltinVariable = 0x0353BD90;
+constexpr std::uintptr_t kBuiltinXIndex = 0x03C6A79C;
 constexpr std::uintptr_t kGameGlobalObject = 0x03D36BB0;
 constexpr std::size_t kCoopEnabled = 0x946;
+constexpr std::size_t kPlayerInstances = 0x2CCF;
+constexpr std::size_t kSpawnPlayerSlot = 0x2D54;
 constexpr double kMultiplayerMenu = 1046;
 std::uintptr_t imageBase = 0;
 wchar_t logPath[MAX_PATH]{};
 bool tracingLocalSave = false;
 bool localWorldStarted = false;
+bool combatWorldRequested = false;
+bool steamMovementRun = false;
+voidigo::InputState peerControls{};
 
 void InitializeLogPath() {
     wchar_t path[MAX_PATH]{};
@@ -164,6 +183,10 @@ struct LaunchOptions {
     bool localTest = false;
     bool autoMenu = false;
     bool twoActors = false;
+    bool combatTest = false;
+    bool movementTest = false;
+    bool steamMenu = false;
+    bool hostMovementTest = false;
     int cameraSlot = -1;
     SteamMode steam = SteamMode::None;
     voidigo::SteamId lobby = 0;
@@ -235,6 +258,18 @@ const LaunchOptions& Options() {
                 parsed.autoMenu = true;
             } else if (arg == L"--voidigo-coop-two-actors") {
                 parsed.twoActors = true;
+            } else if (arg == L"--voidigo-coop-combat-test") {
+                parsed.combatTest = true;
+            } else if (arg == L"--voidigo-coop-movement-test") {
+                parsed.movementTest = true;
+            } else if (arg == L"--voidigo-coop-steam-menu") {
+                parsed.steamMenu = true;
+            } else if (arg == L"--voidigo-coop-host-movement-test") {
+                parsed.hostMovementTest = true;
+            } else if (arg == L"+connect_lobby" && i + 1 < count) {
+                parsed.lobby = ReadLobbyId(args[++i]);
+                parsed.steamMenu = true;
+                mode = parsed.lobby ? SteamMode::Join : SteamMode::Invalid;
             } else if (arg == L"--voidigo-coop-camera=0") {
                 parsed.cameraSlot = 0;
             } else if (arg == L"--voidigo-coop-camera=1") {
@@ -252,10 +287,23 @@ const LaunchOptions& Options() {
             }
         }
         LocalFree(args);
+        if (parsed.hostMovementTest) {
+            parsed.steamMenu = true;
+            parsed.twoActors = true;
+            parsed.combatTest = true;
+            if (parsed.cameraSlot < 0) {
+                parsed.cameraSlot = 0;
+            }
+        }
         if (parsed.localTest && parsed.steam != SteamMode::None) {
             parsed.steam = SteamMode::Invalid;
         }
-        if (parsed.localTest || parsed.steam != SteamMode::None) {
+        if (parsed.steamMenu && parsed.localTest) {
+            parsed.steamMenu = false;
+            parsed.steam = SteamMode::Invalid;
+        }
+        parsed.autoMenu = parsed.autoMenu || parsed.steamMenu;
+        if (parsed.localTest || parsed.steam != SteamMode::None || parsed.steamMenu) {
             parsed.isolatedProfile = HasIsolatedProfile();
             if (!parsed.isolatedProfile) {
                 Trace("Build a separate test profile with Prepare-Preview.ps1 -IsolatedProfile.");
@@ -266,19 +314,72 @@ const LaunchOptions& Options() {
     return options;
 }
 
-Value* GameCoopFlag() {
-    const auto* global = *reinterpret_cast<const std::uintptr_t* const*>(imageBase + kGameGlobalObject);
-    if (!global) {
+std::atomic<voidigo::SteamId> acceptedLobby{0};
+const char* inviteMenuText = "[I] INVITE FRIEND  |  ACCEPT INVITES IN STEAM";
+
+// The shipped Win32 Steamworks library uses three CCallbackBase virtual methods,
+// then a byte of flags and an integer callback ID. Keep the listener for the game process lifetime.
+class LobbyJoinCallback {
+public:
+    virtual void Run(void* payload) {
+        voidigo::SteamId lobby = 0;
+        std::memcpy(&lobby, payload, sizeof(lobby));
+        acceptedLobby.store(lobby);
+    }
+    virtual void Run(void* payload, bool failed, voidigo::ApiCall) {
+        if (!failed) {
+            Run(payload);
+        }
+    }
+    virtual int GetCallbackSizeBytes() { return 16; }  // Lobby Steam ID followed by friend's Steam ID.
+
+    std::uint8_t flags = 0;
+    int callbackId = 0;
+};
+static_assert(sizeof(LobbyJoinCallback) == 12);
+
+void ObserveSteamInvites() {
+    static LobbyJoinCallback listener;
+    static const bool registered = [] {
+        try {
+            const voidigo::SteamLibrary library(true);
+            constexpr int gameLobbyJoinRequested = 333;
+            library.Get<void (*)(LobbyJoinCallback*, int)>("SteamAPI_RegisterCallback")(&listener, gameLobbyJoinRequested);
+            Trace("Listening for Steam lobby invites in the multiplayer menu.");
+            return true;
+        } catch (const std::exception& error) {
+            Trace(error.what());
+            return false;
+        }
+    }();
+    (void)registered;
+}
+
+void MultiplayerMenuHint(Value* result, const char* original) {
+    const auto& options = Options();
+    using CreateString = void (*)(Value*, const char*);
+    reinterpret_cast<CreateString>(imageBase + kCreateString)(result,
+        options.isolatedProfile && options.steamMenu ? inviteMenuText : original);
+}
+
+Value* InstanceVariable(const void* instance, std::size_t index) {
+    if (!instance) {
         return nullptr;
     }
-    auto* fields = reinterpret_cast<Value*>(global[1]);
+    const auto* object = static_cast<const std::uintptr_t*>(instance);
+    auto* fields = reinterpret_cast<Value*>(object[1]);
     if (fields) {
-        return &fields[kCoopEnabled];
+        return &fields[index];
     }
     // The native scripts use the variable accessor when the dense field array is absent.
-    const auto* vtable = reinterpret_cast<const std::uintptr_t*>(global[0]);
+    const auto* vtable = reinterpret_cast<const std::uintptr_t*>(object[0]);
     using AccessVariable = Value* (__thiscall *)(const void*, int);
-    return vtable ? reinterpret_cast<AccessVariable>(vtable[1])(global, static_cast<int>(kCoopEnabled)) : nullptr;
+    return vtable ? reinterpret_cast<AccessVariable>(vtable[1])(instance, static_cast<int>(index)) : nullptr;
+}
+
+Value* GlobalVariable(std::size_t index) {
+    const auto* global = *reinterpret_cast<const void* const*>(imageBase + kGameGlobalObject);
+    return InstanceVariable(global, index);
 }
 
 bool IsNumeric(const Value& value) {
@@ -286,8 +387,22 @@ bool IsNumeric(const Value& value) {
     return kind == 0 || kind == 13;
 }
 
+int PlayerSlot(const Value* value) {
+    if (!value) {
+        return -1;
+    }
+    const auto kind = value->kind & kKindMask;
+    if (IsNumeric(*value) && (value->real == 0 || value->real == 1)) {
+        return static_cast<int>(value->real);
+    }
+    if ((kind == 7 || kind == 10) && (value->integer == 0 || value->integer == 1)) {
+        return static_cast<int>(value->integer);
+    }
+    return -1;
+}
+
 bool CoopIsEnabled() {
-    const auto* coop = GameCoopFlag();
+    const auto* coop = GlobalVariable(kCoopEnabled);
     if (!coop) {
         return false;
     }
@@ -302,7 +417,7 @@ void RequestTwoActors() {
     if (!Options().twoActors) {
         return;
     }
-    auto* coop = GameCoopFlag();
+    auto* coop = GlobalVariable(kCoopEnabled);
     if (!coop) {
         Trace("Two-actor test could not resolve the original co-op setting.");
         return;
@@ -328,18 +443,173 @@ Value* GenerateLocalWorld(void* self, void* other, Value* result, int argc, Valu
     return reinterpret_cast<Script>(imageBase + kGenerateWorld)(self, other, result, argc, args);
 }
 
+void UpdateSteamTest();
+
+Value* UpdateLocalWorld(void* self, void* other, Value* result, int argc, Value** args) {
+    const auto value = reinterpret_cast<Script>(imageBase + kUpdateNetcode)(self, other, result, argc, args);
+    if (steamMovementRun && localWorldStarted) {
+        UpdateSteamTest();
+    }
+    static unsigned campFrames = 0;
+    if (localWorldStarted && Options().twoActors && Options().combatTest && campFrames < 120 && ++campFrames == 120) {
+        combatWorldRequested = true;
+        Trace("Entering a combat run through the native co-op portal transition.");
+        RequestTwoActors();
+        Value ignored{};
+        ignored.kind = 5;
+        reinterpret_cast<Script>(imageBase + kPlayerReset)(self, other, &ignored, 0, nullptr);
+        auto* const* portal = reinterpret_cast<Value* const*>(imageBase + kPortalOrderArguments);
+        Value* portalArgs[] = {portal[0], portal[1]};
+        ignored = Value{};
+        ignored.kind = 5;
+        reinterpret_cast<Script>(imageBase + kWorldGotoOrder)(self, other, &ignored, 2, portalArgs);
+        Trace("The native co-op portal transition returned.");
+    }
+    return value;
+}
+
 Value* ObservePlayerSpawn(void* self, void* other, Value* result, int argc, Value** args) {
+    int slot = -1;
+    if (Options().twoActors && localWorldStarted) {
+        slot = PlayerSlot(GlobalVariable(kSpawnPlayerSlot));
+    }
     const auto value = reinterpret_cast<Script>(imageBase + kPlayerSpawn)(self, other, result, argc, args);
-    if (Options().twoActors && localWorldStarted && argc == 4 && args && args[2] && IsNumeric(*args[2])) {
-        static bool seenZero = false;
-        static bool seenOne = false;
-        if (!seenZero && args[2]->real == 0) {
-            Trace("The native player spawner returned for slot zero.");
-            seenZero = true;
-        } else if (!seenOne && args[2]->real == 1) {
-            Trace("The native player spawner returned for slot one.");
-            seenOne = true;
+    if (slot >= 0) {
+        static bool seen[2][2]{};
+        auto& first = seen[combatWorldRequested][slot];
+        if (!first) {
+            char message[90]{};
+            std::snprintf(message, sizeof(message), "The native player spawner returned for slot %d in %s.",
+                          slot, combatWorldRequested ? "the combat run" : "camp");
+            Trace(message);
+            first = true;
         }
+    }
+    return value;
+}
+
+bool ApplyMovement(void* controls, int slot, const voidigo::InputState& input) {
+    // These are the per-player direction arrays filled by scr_ctrls_logic and read by scr_ctrls_run.
+    constexpr struct {
+        std::size_t variable;
+        voidigo::Action action;
+    } directions[] = {
+        {0x1922, voidigo::Action::Left},
+        {0x357F, voidigo::Action::Right},
+        {0x3DA3, voidigo::Action::Up},
+        {0x0D3D, voidigo::Action::Down},
+    };
+    using ArrayItem = Value* (*)(Value*, int);
+    const auto arrayItem = reinterpret_cast<ArrayItem>(imageBase + kWritableArrayItem);
+    Value* items[std::size(directions)]{};
+    for (std::size_t i = 0; i < std::size(directions); ++i) {
+        auto* array = InstanceVariable(controls, directions[i].variable);
+        if (!array || (array->kind & kKindMask) != 2 || !array->pointer) {
+            return false;
+        }
+        items[i] = arrayItem(array, slot);
+        if (!items[i] || !IsNumeric(*items[i])) {
+            return false;
+        }
+    }
+    for (std::size_t i = 0; i < std::size(directions); ++i) {
+        *items[i] = Value{};
+        items[i]->real = (input.buttons & static_cast<std::uint16_t>(directions[i].action)) != 0;
+    }
+    return true;
+}
+
+struct ActorPosition {
+    int id = 0;
+    double x = 0;
+};
+
+ActorPosition ReadActorX(int slot) {
+    auto* players = GlobalVariable(kPlayerInstances);
+    if (!players || (players->kind & kKindMask) != 2 || !players->pointer) {
+        return {};
+    }
+    using ReadArrayItem = const Value* (__thiscall *)(Value*, int);
+    const auto* entry = reinterpret_cast<ReadArrayItem>(imageBase + kReadArrayItem)(players, slot);
+    if (!entry) {
+        return {};
+    }
+    const auto kind = entry->kind & kKindMask;
+    if (!IsNumeric(*entry) && kind != 7 && kind != 10) {
+        return {};
+    }
+    const auto id = IsNumeric(*entry) ? entry->real : static_cast<double>(entry->integer);
+    // GameMaker distinguishes instance IDs from object indices at 100000.
+    if (!(id >= 100000 && id <= std::numeric_limits<int>::max())) {
+        return {};
+    }
+    using FindInstance = const void* (*)(int);
+    const auto* actor = reinterpret_cast<FindInstance>(imageBase + kFindInstanceById)(static_cast<int>(id));
+    if (!actor) {
+        return {};
+    }
+    using ReadBuiltinVariable = bool (*)(const void*, int, int, Value*);
+    const auto read = reinterpret_cast<ReadBuiltinVariable>(imageBase + kReadBuiltinVariable);
+    const auto index = *reinterpret_cast<const int*>(imageBase + kBuiltinXIndex);
+    Value x{};
+    if (!read(actor, index, std::numeric_limits<int>::min(), &x) || !IsNumeric(x) || !std::isfinite(x.real)) {
+        return {};
+    }
+    return {static_cast<int>(id), x.real};
+}
+
+Value* UpdatePlayerMovement(void* self, void* other, Value* result, int argc, Value** args) {
+    const auto value = reinterpret_cast<Script>(imageBase + kControlLogic)(self, other, result, argc, args);
+    if (!combatWorldRequested || argc != 1 || !args || PlayerSlot(args[0]) != 1 ||
+        !CoopIsEnabled()) {
+        return value;
+    }
+    if (steamMovementRun) {
+        constexpr auto movementButtons = static_cast<std::uint16_t>(voidigo::Action::Left) |
+            static_cast<std::uint16_t>(voidigo::Action::Right) | static_cast<std::uint16_t>(voidigo::Action::Up) |
+            static_cast<std::uint16_t>(voidigo::Action::Down);
+        static bool loggedMovement = false;
+        const bool applied = ApplyMovement(self, 1, peerControls);
+        if (!loggedMovement && (peerControls.buttons & movementButtons) != 0 && applied) {
+            Trace("Applied Steam movement input to slot 1 in the combat run.");
+            loggedMovement = true;
+        }
+        return value;
+    }
+    if (!Options().movementTest) {
+        return value;
+    }
+    static unsigned frames = 0;
+    static ActorPosition start[2]{};
+    if (frames >= 181) {
+        return value;
+    }
+    ++frames;
+    if (frames <= 120) {
+        return value;
+    }
+    voidigo::InputState input;
+    if (frames < 181) {
+        input.buttons = static_cast<std::uint16_t>(voidigo::Action::Right);
+    }
+    const bool applied = ApplyMovement(self, 1, input);
+    if (frames == 121) {
+        start[0] = ReadActorX(0);
+        start[1] = ReadActorX(1);
+        Trace(applied ? "Wrote test movement into slot one's native direction arrays."
+                      : "Slot one's native direction arrays were unavailable for the movement test.");
+    } else if (frames == 181) {
+        const auto first = ReadActorX(0);
+        const auto second = ReadActorX(1);
+        if (start[0].id && start[1].id && first.id == start[0].id && second.id == start[1].id && first.id != second.id) {
+            char message[110]{};
+            std::snprintf(message, sizeof(message), "Test movement world X displacement: slot 0 %+.2f, slot 1 %+.2f.",
+                          first.x - start[0].x, second.x - start[1].x);
+            Trace(message);
+        } else {
+            Trace("Could not sample both player positions throughout the movement test.");
+        }
+        Trace(applied ? "Cleared slot one's test movement." : "Could not clear slot one's test movement.");
     }
     return value;
 }
@@ -428,50 +698,71 @@ voidigo::InputState ReadFocusedControls() {
     return state;
 }
 
-void UpdateSteamTest(const LaunchOptions& options) {
+struct SteamTest {
     // Ownership is kept out of DLL detach. Steam drops a disconnected client
     // if the player quits the game before the test's normal cleanup.
-    static voidigo::SteamSession* session = nullptr;
-    static bool finished = false;
-    static bool exchanging = false;
-    static bool transferReady = false;
-    static bool receivedInput = false;
-    static bool receivedAction = false;
-    static voidigo::RemoteInput::Clock::time_point nextInput{};
-    static voidigo::RemoteInput::Clock::time_point inputDeadline{};
-    if (finished) {
+    SteamMode mode = SteamMode::None;
+    voidigo::SteamId lobby = 0;
+    voidigo::SteamSession* session = nullptr;
+    bool exchanging = false;
+    bool transferReady = false;
+    bool receivedInput = false;
+    bool receivedAction = false;
+    bool openInvite = false;
+    voidigo::RemoteInput::Clock::time_point nextInput{};
+    voidigo::RemoteInput::Clock::time_point inputDeadline{};
+};
+
+SteamTest steamTest;
+
+void UpdateSteamTest() {
+    auto& test = steamTest;
+    if (test.mode == SteamMode::None) {
         return;
     }
     try {
-        if (options.steam == SteamMode::Invalid) {
+        if (test.mode == SteamMode::Invalid) {
             throw std::invalid_argument("Choose exactly one Steam test mode and use a decimal lobby ID.");
         }
-        if (!session) {
-            const char* protocol = options.steam == SteamMode::Check ? voidigo::kProtocolValue : voidigo::kGameInputProtocolValue;
-            session = new voidigo::SteamSession(true, protocol);
-            if (options.steam == SteamMode::Join) {
-                session->BeginJoin(options.lobby);
+        if (!test.session) {
+            const char* protocol = test.mode == SteamMode::Check ? voidigo::kProtocolValue : voidigo::kGameInputProtocolValue;
+            test.session = new voidigo::SteamSession(true, protocol);
+            if (test.mode == SteamMode::Join) {
+                test.session->BeginJoin(test.lobby);
             } else {
-                session->BeginCreate(options.steam == SteamMode::Host ? voidigo::kFriendsOnly : voidigo::kPrivate);
+                test.session->BeginCreate(test.mode == SteamMode::Host ? voidigo::kFriendsOnly : voidigo::kPrivate);
             }
         }
+        auto* const session = test.session;
         if (!session->PollLobby()) {
             return;
         }
-        if (options.steam == SteamMode::Check) {
+        if (test.mode == SteamMode::Check) {
             session->VerifySingleMember();
             Trace("Voidigo in-game Steam test verified a private two-slot lobby.");
         } else {
-            if (!exchanging) {
-                session->BeginExchange(options.steam == SteamMode::Host);
+            if (!test.exchanging) {
+                session->BeginExchange(test.mode == SteamMode::Host);
                 char message[112]{};
                 std::snprintf(message, sizeof(message), "Steam lobby %llu. Waiting up to 90 seconds for the peer test.",
                               static_cast<unsigned long long>(session->LobbyId()));
                 Trace(message);
-                exchanging = true;
+                test.exchanging = true;
+                inviteMenuText = test.mode == SteamMode::Host ? "WAITING FOR FRIEND  |  [I] INVITE FRIEND"
+                                                            : "CONNECTING TO FRIEND...";
+            }
+            if (test.openInvite && !test.transferReady) {
+                test.openInvite = false;
+                if (session->OpenInviteDialog()) {
+                    Trace("Requested the Steam Overlay invite dialog for this lobby.");
+                    inviteMenuText = "WAITING FOR FRIEND  |  [I] INVITE FRIEND";
+                } else {
+                    Trace("Steam reports the in-game overlay is unavailable.");
+                    inviteMenuText = "ENABLE STEAM OVERLAY  |  [I] RETRY";
+                }
             }
             const auto now = voidigo::RemoteInput::Clock::now();
-            if (!transferReady) {
+            if (!test.transferReady) {
                 if (!session->PollExchange()) {
                     return;
                 }
@@ -480,38 +771,80 @@ void UpdateSteamTest(const LaunchOptions& options) {
                 if (relayed.has_value()) {
                     Trace(*relayed ? "Steam reports a relay route." : "Steam reports a direct route.");
                 }
-                inputDeadline = now + std::chrono::seconds(15);
-                transferReady = true;
+                test.inputDeadline = now + std::chrono::seconds(15);
+                test.transferReady = true;
+                inviteMenuText = "CONNECTED  |  PRESS WASD TO TEST INPUT";
             }
-            if (now < inputDeadline && (!receivedInput || session->PeerStillPresent())) {
-                if (now >= nextInput) {
-                    nextInput = now + std::chrono::milliseconds(16);
-                    if (session->PollInput(ReadFocusedControls()) && !receivedInput) {
+            if (now < test.inputDeadline && session->PeerStillPresent()) {
+                if (now >= test.nextInput) {
+                    test.nextInput = now + std::chrono::milliseconds(16);
+                    if (session->PollInput(ReadFocusedControls()) && !test.receivedInput) {
                         Trace("Received a valid keyboard and aim frame from the other Steam player.");
-                        receivedInput = true;
+                        test.receivedInput = true;
                     }
-                    if (!receivedAction && session->PeerInput().buttons != 0) {
+                    if (!test.receivedAction && session->PeerInput().buttons != 0) {
                         Trace("Received a keyboard action from the other Steam player.");
-                        receivedAction = true;
+                        test.receivedAction = true;
                     }
+                }
+                if (steamMovementRun) {
+                    peerControls = session->PeerInput();
                 }
                 return;
             }
-            Trace(receivedInput ? "Steam input transport test completed." : "Steam input transport test received no frames.");
+            Trace(test.receivedInput ? "Steam input transport test completed." : "Steam input transport test received no frames.");
+            inviteMenuText = test.receivedInput ? "TEST COMPLETE  |  [I] INVITE FRIEND" : "FRIEND DISCONNECTED  |  [I] RETRY";
         }
     } catch (const std::exception& error) {
         Trace(error.what());
+        inviteMenuText = "STEAM CONNECTION FAILED  |  [I] RETRY";
     }
-    delete session;
-    session = nullptr;
-    finished = true;
+    delete test.session;
+    test = SteamTest{};
+    peerControls = {};
 }
 
 Value* CheckLocalTest(void* self, void* other, Value* result, int argc, int index, Value** args) {
     const auto& options = Options();
-    if (options.isolatedProfile && options.steam != SteamMode::None) {
-        UpdateSteamTest(options);
+    if (options.isolatedProfile && (options.steam != SteamMode::None || options.steamMenu)) {
+        static bool initialized = false;
+        if (!initialized) {
+            initialized = true;
+            steamTest.mode = options.steam;
+            steamTest.lobby = options.lobby;
+            steamTest.openInvite = options.steamMenu && options.steam == SteamMode::Host;
+            if (options.steamMenu) {
+                ObserveSteamInvites();
+            }
+        }
+        if (options.steamMenu) {
+            const auto invitedLobby = acceptedLobby.exchange(0);
+            if (invitedLobby && steamTest.mode == SteamMode::None) {
+                steamTest.mode = SteamMode::Join;
+                steamTest.lobby = invitedLobby;
+                inviteMenuText = "JOINING STEAM LOBBY...";
+                Trace("Accepted a Steam lobby invite in the multiplayer menu.");
+            }
+            Value key{};
+            key.real = 'I';
+            Value pressed{};
+            const auto keyboard = reinterpret_cast<KeyboardBuiltin>(imageBase + kKeyboardPressed);
+            keyboard(&pressed, self, other, 1, &key);
+            if (pressed.real != 0 && steamTest.mode == SteamMode::None) {
+                steamTest.mode = SteamMode::Host;
+                inviteMenuText = "CREATING STEAM LOBBY...";
+            }
+            if (pressed.real != 0 && steamTest.mode == SteamMode::Host) {
+                steamTest.openInvite = true;
+            }
+        }
+        UpdateSteamTest();
         *result = Value{};
+        if (options.hostMovementTest && steamTest.mode == SteamMode::Host && steamTest.receivedInput && !steamMovementRun) {
+            steamMovementRun = true;
+            result->real = 1;
+            Trace("Starting the host combat movement test after the Steam handshake.");
+        }
         return result;
     }
     static unsigned frames = 0;
@@ -537,7 +870,7 @@ Value* LoadLocalTest(void* self, void* other, Value* result, int argc, Value** a
     const auto value = reinterpret_cast<Script>(imageBase + kLoadSave)(self, other, result, argc, args);
     tracingLocalSave = false;
     Trace("Local Test returned from scr_save_file_load.");
-    if (Options().isolatedProfile && Options().localTest) {
+    if (Options().isolatedProfile && (Options().localTest || steamMovementRun)) {
         Trace("Local Test is applying the ordinary save menu's world reset.");
         Value resetResult{};
         resetResult.kind = 5;
@@ -566,6 +899,7 @@ void InstallMenuInput() {
     RedirectCall(imageBase, 0x0063A1FE, 0x02C800D0, reinterpret_cast<std::uintptr_t>(&MenuKeyboard<kKeyboardPressed>));
     RedirectCall(imageBase, 0x0063A2B8, 0x02C804A0, reinterpret_cast<std::uintptr_t>(&MenuKeyboard<kKeyboardReleased>));
     RedirectCall(imageBase, 0x02D1C501, kCallBuiltin, reinterpret_cast<std::uintptr_t>(&CheckLocalTest));
+    RedirectCall(imageBase, 0x02D1CD65, kCreateString, reinterpret_cast<std::uintptr_t>(&MultiplayerMenuHint));
     RedirectCall(imageBase, 0x02D1C609, kLocalStart, reinterpret_cast<std::uintptr_t>(&StartLocalTest));
     RedirectCall(imageBase, 0x02D1C661, kLoadSave, reinterpret_cast<std::uintptr_t>(&LoadLocalTest));
     RedirectCall(imageBase, 0x00A3BAF4, kFindInstances, reinterpret_cast<std::uintptr_t>(&FindSaveInstances));
@@ -573,6 +907,8 @@ void InstallMenuInput() {
     RedirectCall(imageBase, 0x004F6185, kViewFollow, reinterpret_cast<std::uintptr_t>(&FollowLocalPlayer));
     RedirectCall(imageBase, 0x00C95913, kPlayerSpawn, reinterpret_cast<std::uintptr_t>(&ObservePlayerSpawn));
     RedirectCall(imageBase, 0x02D786E8, kGenerateWorld, reinterpret_cast<std::uintptr_t>(&GenerateLocalWorld));
+    RedirectCall(imageBase, 0x02D3335D, kUpdateNetcode, reinterpret_cast<std::uintptr_t>(&UpdateLocalWorld));
+    RedirectCall(imageBase, 0x0052DF37, kControlLogic, reinterpret_cast<std::uintptr_t>(&UpdatePlayerMovement));
 }
 }  // namespace
 
